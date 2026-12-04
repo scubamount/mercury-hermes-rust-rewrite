@@ -230,3 +230,35 @@ pub async fn report(
         .report(provider.config(), provider.client(), group, detail, live)
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(levels: &[&str]) -> ModelRoute {
+        ModelRoute { reasoning_efforts: levels.iter().map(|l| (*l).to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_clamp_respects_the_levels_the_model_advertises() {
+        // Upstream's fix(vertex) 0eeb0f4adf: the shared Gemini 4 mapping stops at "high", so a model
+        // with a fourth level needs its own step or xhigh/max/ultra silently arrive as "high". The
+        // same shape here: the clamp can only offer what the catalog advertises.
+        let capped = route(&["low", "medium", "high"]);
+        for wanted in ["xhigh", "max", "ultra"] {
+            assert_eq!(capped.clamp_effort(wanted), "high", "{wanted} caps at the model's top level");
+        }
+        // A model that advertises the fourth level receives it unchanged.
+        let xhigh = route(&["low", "medium", "high", "xhigh"]);
+        assert_eq!(xhigh.clamp_effort("xhigh"), "xhigh");
+        assert_eq!(xhigh.clamp_effort("max"), "xhigh", "above xhigh still caps at xhigh");
+        // A level below the model's lowest is raised to the lowest it has, never left unsendable.
+        let high = route(&["high"]);
+        assert_eq!(high.clamp_effort("low"), "high");
+        // "none" is always honoured, and an empty catalog keeps every level except the internal one.
+        assert_eq!(capped.clamp_effort("none"), "none");
+        let any = route(&[]);
+        assert_eq!(any.clamp_effort("xhigh"), "xhigh");
+        assert_eq!(any.clamp_effort("ultra"), "max", "ultra is internal");
+    }
+}
