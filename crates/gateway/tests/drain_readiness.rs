@@ -243,6 +243,15 @@ async fn degraded_readiness_is_private_and_does_not_contact_provider() {
     assert_eq!(public["state"], "degraded");
     assert!(public.get("reasons").is_none());
     assert!(!public.to_string().contains("secret"));
+    // Degraded is not draining: a supervisor that sees 503 must not conclude the profile stopped
+    // taking work, so both surfaces say accepting_work and a mutation still succeeds. RPC admission
+    // is governed by the drain allowlist, not by this flag, so this pins the reported contract and
+    // the call path rather than a gate.
+    assert_eq!(public["accepting_work"], true);
+    assert_eq!(readiness["accepting_work"], true);
+    let client = client(&owner).await;
+    client.request("provider.set", json!({"base_url":"http://127.0.0.1:1/v1","model":"degraded-model"}))
+        .await.expect("a degraded profile still accepts a mutating call");
     host.shutdown().await.unwrap();
 }
 
