@@ -1,0 +1,35 @@
+# Headless Mercury gateway as a systemd user unit (issue #103).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/linux/hermes-gateway.service ~/.config/systemd/user/
+#   # Replace __BINARY__ and __PROFILE__ (absolute paths; systemd does not expand them).
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hermes-gateway.service
+#   systemctl --user status hermes-gateway.service
+#
+# Health (what a supervisor polls; 200 ready, 503 draining or degraded):
+#   The URL is printed on the gateway's first line, so read it from the journal:
+#   journalctl --user -u hermes-gateway.service -n 1 -o cat | jq -r .http_url
+#
+# Stop (drains in-flight work, then releases the profile):
+#   systemctl --user stop hermes-gateway.service
+#
+# The unit keeps the profile's owner lock, so a restart replaces one owner, never two.
+[Unit]
+Description=Mercury headless gateway
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=__BINARY__ gateway run --data-dir __PROFILE__ --port 0
+Restart=on-failure
+RestartSec=10
+# SIGTERM drains through the gateway's own shutdown path; the grace period bounds it.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# The profile is private: its token file and database are readable by this user only.
+UMask=0077
+
+[Install]
+WantedBy=default.target

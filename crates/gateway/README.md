@@ -436,6 +436,32 @@ On a Linux profile host, `display.status` reports whether the bot desktop is ins
 
 The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
 
+## Run the headless owner as a service
+
+For unattended use, templates for a per-user macOS launchd job
+(`packaging/macos/com.nousresearch.hermes.gateway.plist`) and a systemd user unit
+(`packaging/linux/hermes-gateway.service`) start the owner with `gateway run --data-dir <profile>
+--port 0`. Both run under the login user, keep the profile's owner lock so a restart replaces one
+owner rather than starting a second, and send SIGTERM so the gateway drains through its own shutdown
+path.
+
+Supervise on the health endpoint. `GET /health` on the gateway's printed `http_url` answers `200`
+with `{"state":"ready","status":"ok","accepting_work":true,...}` while the profile is ready, and
+`503` with `state` `draining` or `degraded` (and `accepting_work: false` when draining). The URL is
+in the single startup JSON line, so a supervisor reads it once and polls it:
+
+```sh
+binary=target/release/hermes-gateway
+profile="$HOME/.local/share/mercury-headless"
+hermes_url=$("$binary" gateway run --data-dir "$profile" --port 0 2>/dev/null | head -1 | jq -r .http_url)
+curl -fsS "$hermes_url/health"
+```
+
+With the owner already running, `gateway status --data-dir <profile>` prints the same readiness
+through the private control socket, and `gateway drain --data-dir <profile> --grace-seconds N` stops
+it after in-flight work settles. A test that starts the service, submits a headless turn, restarts
+the service and reattaches is the ticket's second acceptance item and is not in this repository yet.
+
 ## Verification
 
 ```sh

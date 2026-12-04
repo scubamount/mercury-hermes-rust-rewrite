@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Headless Mercury gateway as a per-user launchd job (issue #103).
+
+  Install:
+    mkdir -p ~/Library/LaunchAgents
+    cp packaging/macos/com.nousresearch.hermes.gateway.plist ~/Library/LaunchAgents/
+    # Replace __PROFILE__ and __BINARY__ (absolute paths; no shell expansion happens here).
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.nousresearch.hermes.gateway.plist
+    launchctl print gui/$(id -u)/com.nousresearch.hermes.gateway | head
+
+  Health (what a supervisor polls; 200 ready, 503 draining or degraded):
+    curl -fsS "$(HERMES_PROFILE)/gateway.health" || true   # see README: the URL is printed at start
+
+  Stop (drains in-flight work, then releases the profile):
+    launchctl kill SIGTERM gui/$(id -u)/com.nousresearch.hermes.gateway
+
+  The job keeps the owner lock for its profile, so launchd's restart replaces one owner, never two.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nousresearch.hermes.gateway</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__BINARY__</string>
+        <string>gateway</string>
+        <string>run</string>
+        <string>--data-dir</string>
+        <string>__PROFILE__</string>
+        <string>--port</string>
+        <string>0</string>
+    </array>
+    <!-- One owner per profile: a second copy exits when the lock is held. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <!-- SIGTERM drains through the gateway's own shutdown path. -->
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>__PROFILE__/gateway.log</string>
+    <key>StandardErrorPath</key>
+    <string>__PROFILE__/gateway.err.log</string>
+</dict>
+</plist>
