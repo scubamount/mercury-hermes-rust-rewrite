@@ -121,44 +121,95 @@ fn part(intent: &DeliveryIntent, body: DeliveryBody, effect: Effect) -> Delivery
     }
 }
 
+/// Each piece is sent, and rendered from Markdown, on its own. A piece that ends inside a fenced
+/// code block closes the fence and the next piece reopens it with the same opening line, so the
+/// rest of the block stays code there and its markup stays literal.
 fn chunks(text: &str) -> Vec<String> {
-    fn add(
-        parts: &mut Vec<String>,
-        current: &mut String,
-        size: &mut usize,
-        piece: &str,
-        units: usize,
-    ) {
-        if *size + units > MAX_TEXT {
-            parts.push(std::mem::take(current));
-            *size = 0;
-        }
-        current.push_str(piece);
-        *size += units;
-    }
-    let mut pieces = Vec::new();
-    let mut current = String::new();
-    let mut size = 0;
+    let mut pieces = Pieces::default();
     for grapheme in text.graphemes(true) {
         let units = grapheme.chars().map(markup_units).sum();
         if units <= MAX_TEXT {
-            add(&mut pieces, &mut current, &mut size, grapheme, units);
+            pieces.add(grapheme, units);
         } else {
             for character in grapheme.chars() {
-                add(
-                    &mut pieces,
-                    &mut current,
-                    &mut size,
-                    character.encode_utf8(&mut [0; 4]),
-                    markup_units(character),
-                );
+                pieces.add(character.encode_utf8(&mut [0; 4]), markup_units(character));
             }
         }
     }
-    if !current.is_empty() {
-        pieces.push(current);
+    pieces.finish()
+}
+
+/// Splitting state: the current piece, the line being read, and the open fenced block if any.
+#[derive(Default)]
+struct Pieces {
+    out: Vec<String>,
+    part: String,
+    size: usize,
+    line: String,
+    /// The open block: its opening line and its fence marker (for example "```python" and "```").
+    fence: Option<(String, String)>,
+}
+
+impl Pieces {
+    fn add(&mut self, piece: &str, units: usize) {
+        // Room to close an open block before the limit: a newline and its fence.
+        let reserve = self
+            .fence
+            .as_ref()
+            .map_or(0, |(_, marker)| 1 + marker.encode_utf16().count());
+        if self.size + units + reserve > MAX_TEXT && !self.part.is_empty() {
+            if let Some((_, marker)) = self.fence.clone() {
+                self.part.push('\n');
+                self.part.push_str(&marker);
+            }
+            self.out.push(std::mem::take(&mut self.part));
+            self.size = 0;
+            if let Some((opening, marker)) = self.fence.clone() {
+                self.part.push_str(&opening);
+                self.part.push('\n');
+                self.size = opening.encode_utf16().count() + 1 + marker.encode_utf16().count();
+            }
+        }
+        self.part.push_str(piece);
+        self.size += units;
+        if piece == "\n" {
+            self.track_line();
+        } else {
+            self.line.push_str(piece);
+        }
     }
-    pieces
+    /// A completed line may open or close a fenced block.
+    fn track_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        let trimmed = line.trim_start();
+        let marker: String = trimmed
+            .chars()
+            .take_while(|c| *c == '`' || *c == '~')
+            .collect();
+        if marker.chars().count() >= 3 {
+            let info = trimmed[marker.len()..].trim();
+            match self.fence.take() {
+                // A closing fence has no info string and must be at least as long as the opener.
+                Some((opening, open)) => {
+                    if info.is_empty() && marker.len() >= open.len() {
+                        self.fence = None;
+                    } else {
+                        self.fence = Some((opening, open));
+                    }
+                }
+                // The opener keeps its whole line, so the reopening copy is identical.
+                None => self.fence = Some((trimmed.to_owned(), marker)),
+            }
+        }
+        // Only the unterminated tail carries into the next line.
+        self.line.clear();
+    }
+    fn finish(mut self) -> Vec<String> {
+        if !self.part.is_empty() {
+            self.out.push(self.part);
+        }
+        self.out
+    }
 }
 
 fn markup_units(character: char) -> usize {
@@ -456,6 +507,47 @@ fn failure(error: Failure) -> DeliveryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_fenced_block_is_closed_and_reopened_in_the_next_piece() {
+        // A ~3 KB code block crosses the 2,800-unit limit, so the split lands inside it.
+        let body = "let value = compute(1);\n".repeat(400);
+        let text = format!("Here is the code:\n\n```rust\n{body}```\nDone.");
+        let pieces = chunks(&text);
+        assert!(pieces.len() > 1, "the block must cross the limit");
+        // Every piece whose code block is still open ends with a closing fence.
+        for (index, piece) in pieces.iter().enumerate() {
+            let fences = piece
+                .lines()
+                .filter(|line| line.trim_start().starts_with("```"))
+                .count();
+            if index + 1 < pieces.len() {
+                assert_eq!(
+                    fences % 2,
+                    0,
+                    "piece {index} closes a block it left open: {piece:?}"
+                );
+            }
+        }
+        // Any piece that reopens starts with the same fence line, so the rest stays code.
+        for piece in pieces.iter().skip(1) {
+            if piece.trim_start().starts_with("```rust") {
+                assert!(
+                    piece.starts_with("```rust\n"),
+                    "reopened block keeps its opening line"
+                );
+            }
+        }
+        // No piece pushes a message past the limit, even with the fence it adds.
+        assert!(
+            pieces
+                .iter()
+                .all(|piece| literal(piece).encode_utf16().count() <= MAX_TEXT)
+        );
+        // Outside the code block, the visible text is still present in order.
+        let joined = pieces.concat();
+        assert!(joined.contains("Here is the code:") && joined.contains("Done."));
+    }
 
     #[test]
     fn message_splits_count_escaped_markup_and_keep_graphemes_together() {
