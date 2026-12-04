@@ -619,7 +619,16 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")), "children cannot delegate");
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "skill_manage")), "children cannot stage managed skills");
     assert!(requests.iter().any(|r| r["child"] == false && r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")));
-    assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
+    let child_dirs = || std::fs::read_dir(dir.path().join("subagents")).unwrap()
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir())).count();
+    assert_eq!(child_dirs(), 2, "each child keeps its own session");
+    // Issue #99 (R-05): every child also leaves a durable outcome record, so a client that reconnects
+    // after the turn or after a restart can read what each child did. A finished child reads terminal,
+    // never the `interrupted` a restart infers.
+    let outcomes = hermes_engine::subagents::outcomes(dir.path());
+    assert_eq!(outcomes.len(), 2, "each child leaves one outcome record");
+    assert!(outcomes.iter().all(|o| o.status == "completed"), "a finished child reads completed: {:?}", outcomes.iter().map(|o| &o.status).collect::<Vec<_>>());
+    assert!(outcomes.iter().all(|o| o.summary.as_deref().is_some_and(|s| !s.is_empty())), "each outcome carries the child's answer");
 }
 
 /// The endpoint reports no window and refuses long requests, as local model servers do.
