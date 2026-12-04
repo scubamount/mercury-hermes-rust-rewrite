@@ -108,6 +108,31 @@ fn child_prompt(goal: &str, context: &str) -> String {
 
 #[cfg(test)]
 #[test]
+fn a_child_status_survives_the_gateway_mirror() {
+    // Upstream's fix(gateway) c657c391f5: a delegated child's mirror dropped its status, so the
+    // desktop's status-less text fallback painted a successful "HTTP 200 OK" summary as failed. The
+    // gateway forwards the whole Progress value, so pin that the terminal status and summary survive
+    // the wire encoding unchanged for every status a child can report.
+    for status in ["queued", "running", "completed", "failed", "interrupted"] {
+        let progress = Progress {
+            id: "child".into(), delegation_id: "delegation".into(), goal: "Summarize the page".into(),
+            status: status.into(), task_index: 0, task_count: 1, started_at: 1, updated_at: 2,
+            summary: Some("HTTP 200 OK".into()), current_tool: None, tool_count: 0,
+            preview: "HTTP 200 OK".into(), session_dir: PathBuf::from("/p/subagents/x"), model: "m".into(),
+        };
+        // Exactly what the gateway does before it emits: serde_json::to_value.
+        let wire = serde_json::to_value(&progress).unwrap();
+        assert_eq!(wire["status"], status, "the mirror keeps the child's own status");
+        let back: Progress = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, progress, "the whole value round-trips, {status}");
+    }
+    // A summary that looks like a provider error is still just a summary on a completed child.
+    let completed = Progress { status: "completed".into(), summary: Some("HTTP 200 OK".into()), ..Default::default() };
+    assert_eq!(serde_json::to_value(&completed).unwrap()["status"], "completed");
+}
+
+#[cfg(test)]
+#[test]
 fn a_subagent_prompt_reads_no_files_or_links() {
     let prompt = child_prompt("Summarize @file:/Users/someone/Documents/plan.txt", "Also @url:https://example.com/ and @diff");
     assert!(crate::references::parse(&prompt).is_empty(), "{prompt}");
