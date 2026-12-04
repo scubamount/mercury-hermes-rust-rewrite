@@ -1,3 +1,4 @@
+mod admin;
 mod client;
 mod skills;
 mod telegram;
@@ -42,6 +43,10 @@ pub async fn serve(
     if args.peek().is_some_and(|argument| argument == "client") {
         args.next();
         return client::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "admin") {
+        args.next();
+        return admin::run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "skills") {
         args.next();
