@@ -182,7 +182,7 @@ impl ReplayMachine {
         actions
     }
     /// An old socket's late reply cannot consume a replacement replay hold.
-    pub fn completed(&mut self, sid: &str, generation: u64, result: Value) -> Vec<ReplayAction> {
+    pub fn completed(&mut self, sid: &str, generation: u64, mut result: Value) -> Vec<ReplayAction> {
         if generation != self.generation
             || self
                 .hold
@@ -193,21 +193,28 @@ impl ReplayMachine {
         }
         let mut actions = Vec::new();
         let skip = self.apply_epochs(sid, &result, &mut actions);
+        // Move the events out of the reply: each one is dispatched once, so cloning it first only
+        // copies the whole replayed payload for nothing.
+        let events = result
+            .get_mut("events")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
         if !skip && result["truncated"] == true {
             let mut head = self.cursor(sid).unwrap_or(0.0);
             if let Some(latest) = result["latest_seq"].as_f64().filter(|n| n.is_finite()) {
                 head = head.max(latest);
             }
-            for event in result["events"].as_array().into_iter().flatten() {
+            for event in &events {
                 if let Some(seq) = sequence(event) {
                     head = head.max(seq);
                 }
             }
             self.advance(sid, head, &mut actions);
         } else if !skip {
-            for event in result["events"].as_array().into_iter().flatten() {
+            for event in events {
                 if event["type"].as_str().is_some_and(|s| !s.is_empty()) {
-                    self.dispatch_newer(replayed(event.clone()), &mut actions);
+                    self.dispatch_newer(replayed(event), &mut actions);
                 }
             }
         }
