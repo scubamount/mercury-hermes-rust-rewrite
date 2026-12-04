@@ -521,6 +521,9 @@ impl Shared {
                     let live = inventory.iter().find(|status| status.id == plugin.name);
                     json!({"name":plugin.name,"version":plugin.version,"enabled":plugin.enabled,"key":plugin.name,
                         "commands":if provenance.state == plugins::ProvenanceState::Trusted { live.map_or(0, |status| status.commands.len()) } else { 0 },
+                        // E-01: hook ownership is an operator-visible fact, like the command count. An
+                        // untrusted install has not been activated, so it owns nothing here.
+                        "hooks":if provenance.state == plugins::ProvenanceState::Trusted { live.map(|status| status.hooks.clone()).unwrap_or_default() } else { Vec::new() },
                         "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
                         "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
                         "provenance":provenance})

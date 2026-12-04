@@ -37,6 +37,12 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     let list = client.request("plugins.list", json!({})).await.unwrap();
     assert_eq!(list["plugins"][0]["provenance"]["state"], "trusted");
     assert_eq!(list["portable_mcp_servers"], json!(["fixture"]));
+    // E-01: the row reports hook ownership, as an empty list rather than an omitted key, so a client
+    // cannot read "no hooks" and "not reported" as the same thing. Scope of this assertion: a portable
+    // plugin has no Python worker, so `live` is None for both the trusted and the revoked case and
+    // both gates here yield []. This pins the key's presence and shape, not which branch produced it;
+    // the trusted-path projection is proven separately by the live embedded-Python inventory test.
+    assert_eq!(list["plugins"][0]["hooks"], json!([]), "hook ownership is reported, empty here");
 
     write_policy(root, &PluginPolicy {
         revocations: vec![Revocation::Plugin { name: "portable-fixture".into() }],
@@ -46,6 +52,8 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     assert_eq!(list["plugins"][0]["enabled"], true);
     assert_eq!(list["plugins"][0]["provenance"]["state"], "revoked");
     assert_eq!(list["portable_mcp_servers"], json!([]));
+    // A revoked install is never activated, so it can claim no hook ownership either.
+    assert_eq!(list["plugins"][0]["hooks"], json!([]), "a revoked plugin owns no hooks");
     let mcp = client.request("mcp.servers.list", json!({})).await.unwrap();
     let row = mcp["servers"].as_array().unwrap().iter()
         .find(|row| row["plugin"] == "portable-fixture").unwrap();

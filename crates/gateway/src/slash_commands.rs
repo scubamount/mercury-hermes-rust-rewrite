@@ -619,6 +619,7 @@ mod tests {
                 argument_mode: None,
             }],
             provider: None,
+            hooks: vec!["pre_tool_call".into()],
             issue: None,
             unsupported: Vec::new(),
             handle: None,
