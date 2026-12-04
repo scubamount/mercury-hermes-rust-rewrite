@@ -354,7 +354,17 @@ impl Library {
                 SessionSource::Hermes { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
                 return Ok(ImportReport { session: self.summary(existing), imported_messages: 0, archive_path: self.checked_directory(&existing.id)?.join("hermes-source.json"), already_imported: true, warnings: vec!["This Hermes conversation has already been imported. The existing native copy was retained.".to_owned()] });
             }
+            let origin = archive.sessions.iter().find(|session| session.id == id);
             let mut record = self.new_record(project_id, title, SessionSource::Hermes { database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone() });
+            // An imported chat keeps the source's chronology, or every old conversation sorts as
+            // freshly active and its history reads as if it happened at import time.
+            if let Some(origin) = origin {
+                let started = super::stamp_from_epoch(origin.started_at);
+                let active = super::stamp_from_epoch(origin.last_activity_at.max(origin.started_at));
+                record.created_at = started;
+                record.updated_at = active.clone();
+                record.last_active = Some(active);
+            }
             if record.title == "New chat" && let Some(title) = title_from_history(&history) {
                 record.title = title;
             }
@@ -1071,5 +1081,36 @@ mod removal_projection_tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(ids, vec![6, 8, 11]);
+    }
+}
+
+#[cfg(test)]
+mod source_date_tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn an_imported_chat_keeps_the_source_dates() {
+        // A minimal Hermes state.db: one sessions row and one messages row.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL, source TEXT, title TEXT, last_activity_at REAL);
+             CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL);",
+        ).unwrap();
+        let started = 1_700_000_000.0;
+        let last = 1_700_003_600.0;
+        connection.execute("INSERT INTO sessions VALUES (?1,?2,'cli','An old chat',?3)", params!["old", started, last]).unwrap();
+        connection.execute("INSERT INTO messages VALUES (1,'old','user','hello',?1)", params![started + 5.0]).unwrap();
+        drop(connection);
+
+        let source = HermesHistory::open(&db).unwrap();
+        let library = Library::open(dir.path().join("native")).unwrap();
+        let report = library.import_hermes(&source, "old", None).unwrap();
+        let chat = report.session;
+        assert_eq!(chat.created_at, crate::stamp_from_epoch(started), "created_at is the source start");
+        assert_eq!(chat.last_active.as_deref(), Some(crate::stamp_from_epoch(last).as_str()), "activity is the source end");
+        assert!(chat.created_at < crate::now(), "an old chat is not stamped as new");
     }
 }

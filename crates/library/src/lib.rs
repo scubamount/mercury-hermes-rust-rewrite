@@ -792,6 +792,15 @@ fn title_from_history(history: &History) -> Option<String> {
         .find(|title| !title.is_empty())
         .map(|title| title.chars().take(80).collect())
 }
+/// An RFC 3339 stamp for a source epoch in seconds, in the same form `now` writes. A source row
+/// with no usable time falls back to today rather than 1970.
+fn stamp_from_epoch(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
