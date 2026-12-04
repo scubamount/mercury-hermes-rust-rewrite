@@ -213,7 +213,17 @@ class PluginHost:
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._register = load(plugin_dir, module_name).register
-        call(self._register, (self,), {})
+        # A plugin that raises part way through register() must not leave the contributions it had
+        # already made live for the whole process. Snapshot, and restore on failure.
+        before = (dict(self._tools), {name: list(entries) for name, entries in self._commands.items()},
+                  list(self._hooks), list(self._unloads), set(self._unsupported), self._provider)
+        try:
+            call(self._register, (self,), {})
+        except BaseException:
+            (tools, commands, hooks, unloads, unsupported, provider) = before
+            self._tools, self._commands, self._hooks, self._unloads, self._unsupported, self._provider = (
+                tools, commands, hooks, unloads, unsupported, provider)
+            raise
 
     def get_config(self, key, default=None):
         name = "".join(ch.upper() if ch.isascii() and ch.isalnum() else "_" for ch in key)

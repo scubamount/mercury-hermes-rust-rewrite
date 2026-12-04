@@ -248,6 +248,27 @@ fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
     command
 }
 
+
+/// A plugin that raises part way through register() must not report a usable host, and it must not
+/// leave the contributions it already made behind. The process exits on the failure, so the
+/// observable contract is a non-zero exit whose traceback names the plugin's own error.
+#[test]
+fn a_failed_activation_registers_nothing_and_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("partial");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+def register(ctx):
+    ctx.register_tool("half", "partial", {"name": "half", "description": "x", "parameters": {"type": "object", "properties": {}}}, lambda args: "unused")
+    raise RuntimeError("registration failed after one tool")
+"#).unwrap();
+    let output = fixture_command(&dir, &plugin).output().unwrap();
+    assert!(!output.status.success(), "the host reports the failed activation");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("registration failed after one tool"), "{stderr}");
+    assert!(stderr.contains("register"), "the traceback points at register: {stderr}");
+}
+
 #[test]
 fn hook_transformations_preserve_json_text() {
     let (_dir, mut host) = launch_plugin(r#"
