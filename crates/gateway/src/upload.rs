@@ -408,4 +408,34 @@ mod tests {
         );
         service.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn an_upload_over_the_body_cap_is_refused() {
+        // The route caps the body at MAX_BYTES plus a multipart margin, and the handler also caps the
+        // decoded field. A file of exactly MAX_BYTES fits inside the margin, so it must be accepted;
+        // one byte over MAX_BYTES must be refused with 413 rather than buffered.
+        let root = tempfile::tempdir().unwrap();
+        let config = hermes_engine::Config {
+            kind: Default::default(), cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+        };
+        let service = super::super::Gateway::start(super::super::GatewayConfig::new(root.path(), config)).await.unwrap();
+        let url = format!("{}/api/chat/file-upload", service.http_url());
+        let post = |size: usize| {
+            let mut body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\n\r\n".to_vec();
+            body.extend(std::iter::repeat_n(b'x', size));
+            body.extend_from_slice(b"\r\n--test-boundary--\r\n");
+            reqwest::Client::new().post(&url).bearer_auth(service.token())
+                .header("content-type", "multipart/form-data; boundary=test-boundary")
+                .body(body)
+        };
+        // Exactly the limit is a valid upload; the stored size proves the bytes arrived whole.
+        let response = post(MAX_BYTES).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "a file of exactly MAX_BYTES is accepted");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["size"].as_u64(), Some(MAX_BYTES as u64));
+        // One byte over the limit is refused by the handler's own check.
+        assert_eq!(post(MAX_BYTES + 1).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        service.shutdown().await.unwrap();
+    }
 }
