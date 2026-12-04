@@ -48,7 +48,29 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "messaging.bind_conversation"
         | "messaging.bind_provisioned_destination"
         | "messaging.wake_target"
-        | "messaging.send" => true,
+        | "messaging.send"
+        // Turns, approvals and session edits also write state; while draining they must be refused
+        // like any other mutation rather than run untracked.
+        | "session.mutate"
+        | "session.title"
+        | "session.rewind.preview"
+        | "catalog.session.move_pin"
+        | "session.handoff"
+        | "room.handoff"
+        | "provider.set"
+        | "cron.trigger"
+        | "groups.create"
+        | "groups.delete"
+        | "reload.mcp"
+        | "display.install"
+        | "free_tier.provision"
+        | "free_tier.ack_notice"
+        | "telegram.disconnect"
+        | "skill.protect"
+        | "skill.review.approve"
+        | "skill.review.reject"
+        | "skill.curator.pin"
+        | "skill.curator.restore" => true,
         _ => false,
     }
 }
@@ -141,5 +163,42 @@ impl Shared {
 
     pub(super) fn readiness_snapshot(&self) -> super::readiness::Snapshot {
         self.readiness.snapshot(!self.is_accepting_work())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mutating_method_is_admitted_before_it_runs() {
+        // A method missing from the allowlist skips admit_operation, so while the gateway drains it
+        // runs untracked and succeeds instead of being refused with "owner_draining". The list is
+        // hand-kept, so pin the ones that write state and are easy to forget.
+        let mutating = [
+            "provider.set", "cron.trigger", "groups.create", "groups.delete",
+            "reload.mcp", "display.install", "free_tier.provision", "free_tier.ack_notice",
+            "telegram.disconnect", "skill.protect", "skill.review.approve", "skill.review.reject",
+            "skill.curator.pin", "skill.curator.restore", "catalog.session.move_pin",
+            "session.handoff", "room.handoff", "session.rewind.preview", "session.mutate",
+            "session.title", "catalog.session.set", "catalog.session.delete",
+        ];
+        let missing: Vec<_> = mutating.iter().copied()
+            .filter(|method| !starts_operation(method, None))
+            .collect();
+        assert!(missing.is_empty(), "these mutating methods are not admitted: {missing:?}");
+        // Reads stay out, so a drain does not refuse a client that is only looking.
+        for read in ["ping", "session.list", "session.history", "provider.get", "cron.manage", "skill.review.list"] {
+            assert!(!starts_operation(read, None), "{read} is a read");
+        }
+        // Turn control must NOT be admitted: finishing or answering an in-flight turn is what a
+        // drain waits for. drain_readiness.rs proves a retried prompt.submit and an old
+        // approval.respond both succeed while the gateway drains.
+        for control in ["prompt.submit", "prompt.cancel", "approval.respond", "session.interrupt"] {
+            assert!(!starts_operation(control, None), "{control} must stay available while draining");
+        }
+        // cron.manage mutates only when it is not a list, which the action decides.
+        assert!(!starts_operation("cron.manage", Some("list")));
+        assert!(starts_operation("cron.manage", Some("create")));
     }
 }
