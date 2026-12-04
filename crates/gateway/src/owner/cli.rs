@@ -1,3 +1,4 @@
+mod chat;
 mod client;
 mod skills;
 mod telegram;
@@ -46,6 +47,10 @@ pub async fn serve(
     if args.peek().is_some_and(|argument| argument == "skills") {
         args.next();
         return skills::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "chat") {
+        args.next();
+        return chat::run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();
