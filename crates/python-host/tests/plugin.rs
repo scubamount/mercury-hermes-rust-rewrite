@@ -131,6 +131,17 @@ fn a_plugin_registers_tools_and_hooks_through_the_rust_ctx() {
     assert!(text(&broken).contains("boom"));
     assert!(host.request("tools/call", json!({"name": "hidden", "arguments": {}}))["error"].is_object());
 
+    // A key set to the empty string is not set: `KEY=` in .env must hide a requires_env tool just
+    // like an unset key, which upstream's fix(plugins) b1ef9bea69 established for its settings form.
+    let mut blank = fixture_command(&dir, &plugin);
+    blank.env("PLUGIN_CONFIG_VOLUME", "loud").env("HERMES_TEST_UNSET_KEY", "");
+    let mut blank = Host::spawn(blank);
+    blank.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let names: Vec<String> = blank.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap()
+        .iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    assert!(!names.iter().any(|name| name == "needs_key"), "a blank key hides the requires_env tool: {names:?}");
+    drop(blank);
+
     let blocked = host.request("hermes/hook", json!({"name": "pre_tool_call", "kwargs": {"tool_name": "terminal", "args": {"command": "rm -rf /"}, "tool_call_id": "c1"}}));
     assert_eq!(blocked["result"]["results"], json!([{"action": "block", "message": "not on my watch"}]));
     let allowed = host.request("hermes/hook", json!({"name": "pre_tool_call", "kwargs": {"tool_name": "terminal", "args": {"command": "ls"}}}));
