@@ -1299,4 +1299,46 @@ mod tests {
         .unwrap();
         gateway.shutdown().await.unwrap();
     }
+
+    #[test]
+    fn every_advertised_method_has_a_handler_in_the_crate_source() {
+        // `rpc.discover` advertises every name in these lists. A name with no handler answers
+        // -32601, which vendors read as "this gateway lacks the method", so a missing handler is a
+        // quiet contract break. Search only the code outside the list literals: otherwise a name
+        // added to a list would also be found in that same list and the check would be a tautology.
+        let here = std::env::current_dir()
+            .unwrap()
+            .ancestors()
+            .map(|root| root.join("crates/gateway/src"))
+            .find(|dir| dir.join("lib.rs").is_file())
+            .expect("could not locate crates/gateway/src from the test working directory");
+        // Strip each `const METHODS: ... = &[...];` literal, so only dispatch code remains.
+        fn dispatch_only(source: &str) -> String {
+            let mut out = String::with_capacity(source.len());
+            let mut rest = source;
+            while let Some(at) = rest.find("const METHODS:") {
+                out.push_str(&rest[..at]);
+                let tail = &rest[at..];
+                match tail.find("];") {
+                    Some(end) => rest = &tail[end + 2..],
+                    None => { rest = ""; break; }
+                }
+            }
+            out.push_str(rest);
+            out
+        }
+        let bodies: Vec<String> = ["lib.rs", "methods.rs", "teams.rs", "roster_sessions.rs"]
+            .iter()
+            .map(|name| dispatch_only(&std::fs::read_to_string(here.join(name)).unwrap()))
+            .collect();
+        let advertised: Vec<&str> = METHODS.iter().chain(crate::METHODS).copied().collect();
+        // Handled outside these files (the governed-memory module is feature-gated).
+        let outside = ["plugins.memory.source_read"];
+        let missing: Vec<&str> = advertised
+            .into_iter()
+            .filter(|method| !outside.contains(method))
+            .filter(|method| !bodies.iter().any(|body| body.contains(&format!("\"{method}\""))))
+            .collect();
+        assert!(missing.is_empty(), "advertised but no handler names them outside the lists: {missing:?}");
+    }
 }
