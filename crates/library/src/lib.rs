@@ -208,7 +208,9 @@ impl Library {
                 }
             }
             // A chat's first turn is saved before the catalog records its activity, and a crash in
-            // between would leave a chat with turns hidden as empty and reused as a new one.
+            // between would leave a chat with turns hidden as empty and reused as a new one. The
+            // count is one indexed query per unrecorded chat, so this runs on every open rather than
+            // only the first: a new catalog starts with the migration already done.
             let migrating = !catalog.activity_migrated;
             for record in &mut catalog.sessions {
                 if record.last_active.is_some() { continue; }
