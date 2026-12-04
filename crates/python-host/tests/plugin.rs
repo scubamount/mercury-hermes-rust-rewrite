@@ -278,6 +278,30 @@ def register(ctx):
     host.expect_exit();
 }
 
+/// Issue #101 (E-01): hooks are a registration, and the owner must be visible. They were reachable
+/// (initialize advertises them and the Rust host picks hooks from that list) but `hermes/describe`
+/// omitted them, so no per-plugin surface reported which plugin owned a hook.
+#[test]
+fn describe_reports_the_hooks_a_plugin_owns() {
+    let (_dir, mut host) = launch_plugin(r#"
+def register(ctx):
+    ctx.register_hook("pre_tool_call", lambda **_: {"action": "block"})
+    ctx.register_hook("transform_tool_result", lambda result, **_: result)
+    ctx.register_hook("pre_tool_call", lambda **_: None)
+"#, false);
+    let describe = host.request("hermes/describe", json!({}));
+    let hooks: Vec<String> = describe["result"]["hooks"].as_array().unwrap()
+        .iter().map(|h| h.as_str().unwrap().to_owned()).collect();
+    // Deduplicated and sorted: one entry per hook kind, not per callback.
+    assert_eq!(hooks, vec!["pre_tool_call".to_owned(), "transform_tool_result".to_owned()], "{hooks:?}");
+    // initialize still advertises the same set, so the two views cannot drift silently.
+    let initialize = host.request("initialize", json!({}));
+    let advertised: Vec<String> = initialize["result"]["capabilities"]["experimental"]["hermes"]["hooks"]
+        .as_array().unwrap().iter().map(|h| h.as_str().unwrap().to_owned()).collect();
+    assert_eq!(advertised, hooks, "describe and initialize agree on hooks");
+    host.expect_exit();
+}
+
 #[test]
 fn hook_transformations_preserve_json_text() {
     let (_dir, mut host) = launch_plugin(r#"

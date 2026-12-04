@@ -351,8 +351,12 @@ class PluginHost:
         return {"content": [{"type": "text", "text": text}], "isError": failed}
 
     def _describe(self):
+        # E-01: hooks are a registration too. They were reachable (initialize advertises them and the
+        # Rust host decides which to call from that list) but no surface reported them per plugin, so an
+        # operator could not see which plugin owned a hook. Report them with the rest.
         return {"commands": [items[-1][0] for items in self._commands.values()],
                 "provider": str(getattr(self._provider, "name", self.plugin_id)) if self._provider is not None else None,
+                "hooks": sorted({name for name, _ in self._hooks}),
                 "unsupported": sorted(self._unsupported)}
 
     def _command(self, params):
