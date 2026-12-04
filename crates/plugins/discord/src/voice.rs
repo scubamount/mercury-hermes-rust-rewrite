@@ -295,6 +295,17 @@ impl Voice {
         *crate::lock(&self.state) = VoiceState::default();
     }
 
+    /// Undo a join or leave whose operation never reached the socket, so a retry is not blocked by
+    /// local state that no gateway call backs.
+    pub(super) fn abandon(&self, guild: u64, leave: bool) {
+        let mut state = crate::lock(&self.state);
+        if leave {
+            state.leaving.remove(&guild);
+        } else {
+            state.calls.remove(&guild);
+        }
+    }
+
     /// Expire a pending handshake or inactive/revoked binding. The caller
     /// sends the returned voice-state updates through the main Gateway.
     pub(super) fn housekeeping(&self, ingress: &Ingress) -> Vec<Value> {
@@ -665,5 +676,48 @@ impl EventHandler for TrackFinished {
             let _ = done.send(matches!(state.playing, PlayMode::End));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voice() -> Voice {
+        Voice::new(1, DiscordVoiceFxSettings::default())
+    }
+
+    fn call() -> Call {
+        Call {
+            binding: Binding {
+                id: "call".into(),
+                room: Room { kind: RoomKind::Group, chat: "c".into(), thread: None },
+                guild: 9,
+                channel: 7,
+                requester: Sender { id: "u".into(), roles: Default::default() },
+            },
+            session: None,
+            server: None,
+            link: None,
+            last_activity: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn abandoning_a_join_lets_the_same_guild_join_again() {
+        // A join that never reached the socket must not leave the guild marked as called, or a
+        // retry is refused as a conflict and Discord sees "queued" for nothing.
+        let voice = voice();
+        crate::lock(&voice.state).calls.insert(9, call());
+        voice.abandon(9, false);
+        assert!(!crate::lock(&voice.state).calls.contains_key(&9), "the join no longer blocks a retry");
+    }
+
+    #[test]
+    fn abandoning_a_leave_clears_its_pending_marker() {
+        let voice = voice();
+        crate::lock(&voice.state).leaving.insert(4);
+        voice.abandon(4, true);
+        assert!(!crate::lock(&voice.state).leaving.contains(&4), "the leave no longer blocks a retry");
     }
 }
