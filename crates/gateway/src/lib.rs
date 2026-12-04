@@ -130,6 +130,7 @@ pub const METHODS: &[&str] = &[
     "session.history",
     "session.info",
     "session.status",
+    "delegation.outcomes",
     "session.events.since",
     "session.interrupt",
     "session.close",
@@ -1671,6 +1672,15 @@ impl Shared {
                 let session = self.resolve(params).await?;
                 let view = lock(&session.view);
                 Ok(json!({"output":if view.running {"Running"} else {"Idle"}}))
+            }
+            // Issue #99 (R-05): a client that reconnects after a turn, or after a restart, must be able
+            // to read what each delegated child did. The engine records one report per child under
+            // <profile>/subagents; this reads them back and reports work a restart cut short.
+            "delegation.outcomes" => {
+                // Library::open(library_root) makes library.root() the profile root the engine runs
+                // under, which is where subagents::outcomes looks.
+                let outcomes = hermes_engine::subagents::outcomes(self.library.root());
+                Ok(json!({"count": outcomes.len(), "outcomes": outcomes}))
             }
             "session.events.since" => self.replay(params, peer).await,
             "file.attach" => self.attach_file(params,peer).await,

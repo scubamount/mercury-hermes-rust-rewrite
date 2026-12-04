@@ -93,6 +93,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
+        // A profile-level list of delegated children: no session to scope it to, like the other
+        // unscoped profile reads above.
+        "delegation.outcomes" => on(UnscopedProfile, &[]),
         "session.context.refresh" => on(UnscopedProfile, &[]),
         "profiles.describe" | "profiles.list" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
