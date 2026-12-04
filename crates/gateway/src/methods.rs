@@ -1299,4 +1299,36 @@ mod tests {
         .unwrap();
         gateway.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn the_session_list_counts_a_chat_without_building_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        // Two turns: the first has a tool round trip, so the row count is not just turns × 2.
+        let history = json!({"version":1,"turns":[
+            {"prompt":"old","model":"m","entries":[
+                {"role":"assistant","text":"first tool","calls":[{"id":"a","name":"read_file","arguments":"{}"}]},
+                {"role":"tool","id":"a","name":"read_file","result":"sample","approved":true},
+                {"role":"assistant","text":"second round","calls":[]}],"status":{"state":"complete"}},
+            {"prompt":"new","model":"m","entries":[{"role":"assistant","text":"answer","calls":[]}],"status":{"state":"complete"}}]});
+        let chat = shared.library.create_session(None, Some("Counted")).unwrap();
+        hermes_engine::restore_conversation(&chat.directory, history.clone()).unwrap();
+        let listed = shared.dispatch("session.list", &json!({"scope":"stored"}), &local).await.unwrap();
+        let row = listed["sessions"].as_array().unwrap().iter().find(|row| row["id"] == chat.id).unwrap();
+        // One prompt row per turn, plus one row per entry: 1+3 for the first turn and 1+1 for the second.
+        let expected = history["turns"].as_array().unwrap().iter()
+            .map(|turn| 1 + turn["entries"].as_array().unwrap().len()).sum::<usize>();
+        assert_eq!(row["message_count"], json!(expected));
+        assert_eq!(row["message_count"], json!(6));
+        gateway.shutdown().await.unwrap();
+    }
 }

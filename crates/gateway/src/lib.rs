@@ -2421,7 +2421,8 @@ impl Shared {
                     }
                 }
             };
-            let messages = transcript(&summary.id, &history, None);
+            // `transcript` builds every message row only to count them, so count the turns instead.
+            let message_count = rest::message_count(&history);
             let model = settings
                 .model
                 .unwrap_or_else(|| self.provider().model.clone());
@@ -2438,10 +2439,10 @@ impl Shared {
             });
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
-                    "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
+                    "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
