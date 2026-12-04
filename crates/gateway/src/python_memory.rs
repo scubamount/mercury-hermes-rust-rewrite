@@ -247,13 +247,23 @@ impl Shared {
                 }
                 providers.push(option);
             } else {
-                let reason = failed
-                    .map(|(_, reason)| reason.clone())
-                    .or(plugin.issue)
-                    .or_else(|| recovery_error.clone())
-                    .unwrap_or_else(|| "Plugin did not register a memory provider".into());
-                providers
-                    .push(json!({"id":id,"label":label,"status":"unavailable","reason":reason}));
+                // A disabled plugin's issue is the bare "Plugin is disabled"; say what that means
+                // for memory and how to undo it, so an operator is not left guessing.
+                let disabled = plugin.issue.as_deref() == Some("Plugin is disabled");
+                let reason = if disabled {
+                    format!("Plugin '{id}' is installed but disabled. Enable it to use it as the memory provider.")
+                } else {
+                    failed
+                        .map(|(_, reason)| reason.clone())
+                        .or(plugin.issue)
+                        .or_else(|| recovery_error.clone())
+                        .unwrap_or_else(|| "Plugin did not register a memory provider".into())
+                };
+                let mut row = json!({"id":id,"label":label,"status":"unavailable","reason":reason});
+                if disabled {
+                    row["enable"] = json!({"plugin":id});
+                }
+                providers.push(row);
             }
         }
         if let MemoryProvider::Plugin(id) = &settings.memory_provider
@@ -261,8 +271,24 @@ impl Shared {
                 .iter()
                 .any(|row| row["id"].as_str() == Some(selected.as_str()))
         {
-            providers.push(json!({"id":selected,"label":id,"status":"unavailable",
-                "reason":"Plugin is not installed or enabled"}));
+            // Say which of the two it is, and how to undo it. "not installed or enabled" left an
+            // operator with a parked provider guessing, the same complaint upstream's fix(memory)
+            // answered for its panel.
+            let installed = hermes_engine::plugins::installed(self.library.root())
+                .ok()
+                .and_then(|plugins| plugins.into_iter().find(|plugin| &plugin.name == id));
+            let reason = match &installed {
+                Some(plugin) if !plugin.enabled => {
+                    format!("Plugin '{id}' is installed but disabled. Enable it to use it as the memory provider.")
+                }
+                Some(_) => format!("Plugin '{id}' is installed but did not offer a memory provider."),
+                None => format!("Plugin '{id}' is not installed in this profile."),
+            };
+            let mut row = json!({"id":selected,"label":id,"status":"unavailable","reason":reason});
+            if installed.is_some_and(|plugin| !plugin.enabled) {
+                row["enable"] = json!({"plugin":id});
+            }
+            providers.push(row);
         }
         let effective = match settings.memory_provider.resolve(native_available) {
             MemoryProvider::Plugin(_) if !selected_ready => None,

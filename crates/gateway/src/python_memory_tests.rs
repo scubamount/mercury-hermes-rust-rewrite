@@ -493,3 +493,35 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     assert_eq!(handoffs(home.path()).len(), 1);
     model.abort();
 }
+
+#[tokio::test]
+async fn a_disabled_selected_provider_says_so_and_names_the_enable_step() {
+    // Upstream's fix(memory) answered a panel that said only "could not be loaded" for a parked
+    // provider. The same confusion existed here: a selected plugin that was installed but disabled
+    // and one that was never installed both read "not installed or enabled".
+    let home = TempDir::new().unwrap();
+    install_provider(home.path());
+    let mut plugin = hermes_engine::plugins::installed(home.path()).unwrap().remove(0);
+    plugin.enabled = false;
+    fs::write(home.path().join("plugins/installed.json"), serde_json::to_vec(&[plugin]).unwrap()).unwrap();
+    ProfileSettings::update(
+        home.path(),
+        json!({"approval_mode":"off","mcp_tools":false,"memory_provider":format!("plugin:{FIXTURE_ID}")})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture-model".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+    let (owner, _events) = peer();
+    let listing = gateway.shared.dispatch("memory.providers", &json!({}), &owner).await.unwrap();
+    let row = listing["providers"].as_array().unwrap().iter()
+        .find(|row| row["id"].as_str() == Some(&format!("plugin:{FIXTURE_ID}")))
+        .expect("the selected provider is reported");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("installed but disabled"), "{reason}");
+    // The hint names the provider id a client already uses, so it can act without a second lookup.
+    assert_eq!(row["enable"]["plugin"].as_str(), Some(format!("plugin:{FIXTURE_ID}").as_str()), "the enable hint names the provider");
+    assert_eq!(listing["effective"], Value::Null, "a parked provider is not in effect");
+    gateway.shutdown().await.unwrap();
+}
