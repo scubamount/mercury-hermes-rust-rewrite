@@ -645,12 +645,18 @@ impl Hermes {
             _ => Task::none(),
         }
     }
-    pub fn answer_gateway(&self, prompt: String, generation: u64, yes: bool) -> Task<Message> {
-        if !self
-            .approvals
+    /// Claim one decision for this prompt. The first call marks it in flight and returns true; a
+    /// second call before the settled snapshot arrives changes nothing and returns false.
+    pub fn claim_approval(&mut self, prompt: &str, generation: u64) -> bool {
+        self.approvals
             .iter()
             .any(|a| a.call.id == prompt && a.generation == generation)
-        {
+            && self.approvals_in_flight.insert((prompt.to_owned(), generation))
+    }
+    pub fn answer_gateway(&mut self, prompt: String, generation: u64, yes: bool) -> Task<Message> {
+        // One decision per prompt: a second click before the settled snapshot arrives is ignored,
+        // and both buttons stay disabled until that snapshot clears the prompt.
+        if !self.claim_approval(&prompt, generation) {
             return Task::none();
         }
         self.gateway_control(
@@ -975,6 +981,10 @@ impl Hermes {
                         })
                     })
                     .collect();
+                // A prompt the snapshot no longer lists has settled; keep only live in-flight ones.
+                self.approvals_in_flight.retain(|(id, generation)| {
+                    self.approvals.iter().any(|a| &a.call.id == id && a.generation == *generation)
+                });
                 self.fresh_draft = self.history.turns.is_empty() && !self.running;
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
