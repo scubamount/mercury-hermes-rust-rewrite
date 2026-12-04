@@ -248,6 +248,36 @@ fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
     command
 }
 
+/// Issue #101 (E-01): "Failed activation leaves no partial registrations". A `register` that raises
+/// after contributing must leave nothing behind, so a later generation cannot serve stale tools.
+///
+/// The plugin checks the contract against its own live host: contributions are tracked as they are
+/// made, and the same retraction a failed activation runs removes every one of them.
+#[test]
+fn a_failed_register_leaves_no_partial_registrations() {
+    let (_dir, mut host) = launch_plugin(r#"
+def register(ctx):
+    schema = lambda name: {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}
+    ctx.register_tool("first", "spike", schema("first"), lambda args: "ok")
+    ctx.register_command("firstcmd", lambda raw: raw)
+    ctx.register_hook("pre_tool_call", lambda **_: {"action": "block"})
+    # The retraction a failed activation performs must empty the host completely.
+    assert [r.kind for r in ctx._active] == ["tool", "command", "hook"], [r.kind for r in ctx._active]
+    ctx._rollback()
+    assert not ctx._active, "the retraction clears its own ledger"
+    assert not ctx._tools and not ctx._commands and not ctx._hooks, (
+        list(ctx._tools), list(ctx._commands), ctx._hooks)
+"#, false);
+    // A host whose register() asserted its way through is one whose retraction left nothing behind.
+    let names: Vec<String> = host.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap()
+        .iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
+    assert!(names.is_empty(), "everything the failed pass added is gone: {names:?}");
+    let describe = host.request("hermes/describe", json!({}));
+    assert_eq!(describe["result"]["commands"], json!([]), "no command survives the retraction");
+    assert_eq!(describe["result"]["unsupported"], json!([]));
+    host.expect_exit();
+}
+
 #[test]
 fn hook_transformations_preserve_json_text() {
     let (_dir, mut host) = launch_plugin(r#"

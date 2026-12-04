@@ -213,7 +213,30 @@ class PluginHost:
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._register = load(plugin_dir, module_name).register
-        call(self._register, (self,), {})
+        # E-01: a `register` that raises half way must leave nothing behind. Each register_* appends
+        # its handle, so a failed activation retracts exactly what it added; the host then reports no
+        # contributions instead of serving tools from a worker that never finished activating.
+        self._active = []
+        try:
+            call(self._register, (self,), {})
+        except Exception:
+            self._rollback()
+            raise
+
+    def _track(self, registration):
+        # register_* returns None when a contribution is rejected (a malformed command name); such a
+        # call added nothing, so there is nothing to retract.
+        if registration is not None:
+            self._active.append(registration)
+        return registration
+
+    def _rollback(self):
+        # Retract in reverse order, so a later tool overriding an earlier one is undone before it.
+        registrations, self._active = self._active, []
+        for registration in reversed(registrations):
+            registration.dispose()
+        self._provider = None
+        self._unloads.clear()
 
     def get_config(self, key, default=None):
         name = "".join(ch.upper() if ch.isascii() and ch.isalnum() else "_" for ch in key)
@@ -239,7 +262,7 @@ class PluginHost:
             if self._tools.get(name) is entry:
                 del self._tools[name]
 
-        return PluginRegistration(self.plugin_id, "tool", name, remove)
+        return self._track(PluginRegistration(self.plugin_id, "tool", name, remove))
 
     def register_command(self, name, handler, description="", args_hint="", argument_mode=None):
         name = name.lower().strip().lstrip("/").replace(" ", "-")
@@ -261,7 +284,7 @@ class PluginHost:
             if not registrations:
                 del self._commands[name]
 
-        return PluginRegistration(self.plugin_id, "command", name, remove)
+        return self._track(PluginRegistration(self.plugin_id, "command", name, remove))
 
     def register_hook(self, hook_name, callback, hold_stream=False):
         if hook_name not in _TOOL_HOOKS | _LIFECYCLE_HOOKS:
@@ -269,7 +292,7 @@ class PluginHost:
             return None
         entry = (hook_name, callback)
         self._hooks.append(entry)
-        return PluginRegistration(self.plugin_id, "hook", hook_name, lambda: self._hooks.remove(entry))
+        return self._track(PluginRegistration(self.plugin_id, "hook", hook_name, lambda: self._hooks.remove(entry)))
 
     def on_unload(self, callback):
         self._unloads.append(callback)
