@@ -396,7 +396,7 @@ struct Hermes {
     config: Config, screen: Screen, search: String, workspace_path: String,
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
-    banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
+    banner: Option<Banner>, approvals: Vec<Approval>, approvals_in_flight: std::collections::BTreeSet<(String, u64)>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
     run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, browsing: bool,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
@@ -446,7 +446,7 @@ impl Hermes {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false,
-            library: None, sessions: vec![], current: None, project: None, projects: vec![],
+            library: None, sessions: vec![], current: None, project: None, projects: vec![], approvals_in_flight: Default::default(),
             session: None, history: History::default(), rendered: vec![], composer: text_editor::Content::new(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
@@ -2132,6 +2132,25 @@ mod tests {
         let secret = "provider-secret-that-must-not-appear";
         let debug = format!("{:?}", Message::ApiKey(secret.into()));
         assert!(!debug.contains(secret)); assert!(debug.contains("redacted"));
+    }
+    #[test]
+    fn one_approval_accepts_only_the_first_decision() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let prompt = "prompt-1";
+            app.approvals.push(Approval {
+                call: ToolCall { id: prompt.into(), name: "terminal".into(), arguments: "{}".into() },
+                generation: 7,
+            });
+            // The first decision is claimed; the prompt is marked in flight.
+            assert!(app.claim_approval(prompt, 7), "first claim wins");
+            assert!(app.approvals_in_flight.contains(&(prompt.to_string(), 7)));
+            // A second decision, before the settled snapshot clears the prompt, is refused.
+            assert!(!app.claim_approval(prompt, 7), "the second claim is refused");
+            // A prompt that is not listed, or an older generation, is refused too.
+            assert!(!app.claim_approval("other", 7));
+            assert!(!app.claim_approval(prompt, 6));
+        });
     }
     #[test]
     fn preferences_have_no_credential_field() {

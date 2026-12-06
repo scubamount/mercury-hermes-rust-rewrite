@@ -935,8 +935,15 @@ impl Hermes {
         container(column![row![icon("shield", 15, p.accent), text("Approval required").size(13).font(medium())].spacing(8).align_y(Alignment::Center),
             text(tool_label(&approval.call.name)).size(12),
             scrollable(text(args).size(11).font(Font::MONOSPACE)).height(130),
-            row![Space::new().width(Fill), button(text("Deny").size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, false)).padding([6, 12]).style(outline_button),
-                button(text("Allow once").size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, true)).padding([6, 12]).style(primary_button)].spacing(8),
+            row![Space::new().width(Fill), {
+                // One decision per prompt; a settled snapshot clears the in-flight mark.
+                let in_flight = self.approvals_in_flight.contains(&(approval.call.id.clone(), approval.generation));
+                let deny = button(text("Deny").size(12)).padding([6, 12]).style(outline_button);
+                let allow = button(text("Allow once").size(12)).padding([6, 12]).style(primary_button);
+                let deny = if in_flight { deny } else { deny.on_press(Message::Approve(approval.call.id.clone(), approval.generation, false)) };
+                let allow = if in_flight { allow } else { allow.on_press(Message::Approve(approval.call.id.clone(), approval.generation, true)) };
+                row![deny, allow].spacing(8)
+            }].spacing(8),
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
