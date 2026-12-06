@@ -306,14 +306,33 @@ impl DiscordAdapter {
                 Action::Identity => Presentation::Text(format!("Discord account {}", sender.id)),
                 Action::Modal { id, question } => Presentation::Modal { id, question },
                 Action::Voice { guild, leave } => {
+                    // The interaction is already committed, so local voice state and the reply must
+                    // agree with what actually reached the socket: if the bounded queue refuses the
+                    // operation, undo the local change so a retry can send it again.
                     let queued = if disposition.repeated {
                         true
                     } else if leave {
-                        self.leave_voice(ingress, &sender, &route.room, &guild)
-                            .is_some_and(|value| outgoing.try_send(value).is_ok())
+                        match self.leave_voice(ingress, &sender, &route.room, &guild) {
+                            Some(value) => {
+                                if outgoing.try_send(value).is_ok() {
+                                    true
+                                } else {
+                                    if let Ok(guild) = guild.parse() { self.voice.abandon(guild, true); }
+                                    false
+                                }
+                            }
+                            None => false,
+                        }
                     } else {
                         match self.join_voice(ingress, &sender, &route.room, &guild).await {
-                            Ok(operation) => outgoing.try_send(operation).is_ok(),
+                            Ok(operation) => {
+                                if outgoing.try_send(operation).is_ok() {
+                                    true
+                                } else {
+                                    if let Ok(guild) = guild.parse() { self.voice.abandon(guild, false); }
+                                    false
+                                }
+                            }
                             Err(_) => false,
                         }
                     };
