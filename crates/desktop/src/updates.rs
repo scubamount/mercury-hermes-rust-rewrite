@@ -24,6 +24,8 @@ pub(super) enum Action {
     /// Open what was downloaded and close Hermes so it can be replaced.
     Install,
     AtStartup(bool),
+    /// The background save of the "check when Hermes starts" preference reported a failure.
+    StartupSaved(Result<(), String>),
     /// The periodic look while the app runs (only when checking automatically is on).
     Recheck,
 }
@@ -59,6 +61,20 @@ pub(super) struct State {
 
 fn path() -> Option<PathBuf> {
     Session::default_dir().ok().map(|dir| dir.join("update-settings.json"))
+}
+
+/// Persist the "check when Hermes starts" choice without touching the UI thread.
+async fn save_startup(on: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let path = path().ok_or("No data folder".to_owned())?;
+        let folder = path.parent().ok_or("No data folder")?;
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        let file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+        serde_json::to_writer(file.as_file(), &Preferences { at_startup: on }).map_err(|e| e.to_string())?;
+        file.persist(path).map(|_| ()).map_err(|e| e.error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 impl State {
@@ -273,15 +289,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             };
         }
         Action::AtStartup(on) => {
+            // The checkbox flips at once; the directory, tempfile and rename run off the UI thread.
             state.at_startup = on;
-            let saved = path().ok_or("No data folder".to_owned()).and_then(|path| {
-                let folder = path.parent().ok_or("No data folder")?;
-                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-                let file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
-                serde_json::to_writer(file.as_file(), &Preferences { at_startup: on }).map_err(|e| e.to_string())?;
-                file.persist(path).map(|_| ()).map_err(|e| e.error.to_string())
-            });
-            if let Err(error) = saved { state.note = Some(error); }
+            return Task::perform(save_startup(on), |result| Message::Updates(Action::StartupSaved(result)));
+        }
+        Action::StartupSaved(result) => {
+            if let Err(error) = result { state.note = Some(error); }
         }
         _ => {}
     }
@@ -295,6 +308,26 @@ mod tests {
     fn release(tag: &str, digest: &str, url: &str) -> Release {
         serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":"https://github.com/x","assets":[
             {"name":"Hermes-macOS.dmg","browser_download_url":url,"digest":digest}]})).unwrap()
+    }
+
+    #[test]
+    fn the_startup_preference_is_written_by_the_worker() {
+        // Runs against this test's isolated profile, so it never touches the user's data folder.
+        let before = path().expect("an isolated data folder");
+        if let Ok(previous) = std::fs::read(&before) {
+            let _ = std::fs::remove_file(&before);
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            for on in [true, false] {
+                let result = runtime.block_on(save_startup(on));
+                assert!(result.is_ok(), "{result:?}");
+                let saved: Preferences = serde_json::from_slice(&std::fs::read(&before).unwrap()).unwrap();
+                assert_eq!(saved.at_startup, on);
+            }
+            // The file is replaced, not appended: still one JSON document.
+            let text = std::fs::read_to_string(&before).unwrap();
+            assert_eq!(text.matches("at_startup").count(), 1, "{text}");
+            std::fs::write(&before, previous).unwrap();
+        }
     }
 
     #[test]
