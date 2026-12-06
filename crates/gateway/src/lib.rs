@@ -2421,8 +2421,7 @@ impl Shared {
                     }
                 }
             };
-            // `transcript` builds every message row only to count them, so count the turns instead.
-            let message_count = rest::message_count(&history);
+            let message_count = message_count(&history);
             let model = settings
                 .model
                 .unwrap_or_else(|| self.provider().model.clone());
@@ -3635,6 +3634,11 @@ fn read_history(dir: &Path) -> Result<History> {
 }
 fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
+// The transcript emits one prompt row per turn and one row per entry.
+fn message_count(history: &History) -> usize {
+    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
 }
 
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
