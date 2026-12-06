@@ -194,15 +194,8 @@ impl Library {
         // offers no stable link count to check after unpacking.
         let verbose = Command::new("tar").arg("-tvzf").arg(archive).output().context("tar is not available")?;
         ensure!(verbose.status.success(), "That file is not a profile archive");
-        // A hard link inside the profile (a package cache, say) is safe once unpacked as a copy of
-        // its own; one naming anything outside the profile folder is refused.
-        // Only a hard-link entry (its mode starts with `h`) names a target. Its own name may also
-        // contain " link to ", so every reading of the line must keep the target inside.
-        let inside = |target: &str| target.trim_start_matches("./").strip_prefix(&format!("{name}/")).is_some_and(|rest| !rest.split('/').any(|part| part == ".."));
         let listing = String::from_utf8_lossy(&verbose.stdout);
-        ensure!(listing.lines().filter(|line| line.starts_with('h'))
-            .all(|line| line.match_indices(" link to ").all(|(at, separator)| inside(line[at + separator.len()..].trim()))),
-            "The archive holds a hard link to a file outside its profile");
+        ensure!(hard_link_targets_stay_in_profile(&listing, name), "The archive holds a hard link to a file outside its profile");
         ensure!(!self.profiles_dir().join(name).exists(), "A profile named {name} already exists");
         ensure!(!self.bots()?.iter().any(|bot| bot.name == *name), "A bot with that name already exists");
         self.ensure_profiles_dir()?;
@@ -238,6 +231,17 @@ impl Library {
         fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
         Ok(name.to_string())
     }
+}
+
+/// A hard link inside the profile can be unpacked as a separate copy; one outside is refused.
+fn hard_link_targets_stay_in_profile(listing: &str, name: &str) -> bool {
+    let inside = |target: &str| target.trim_start_matches("./").strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| !rest.split('/').any(|part| part == ".."));
+    // Only hard-link entries (mode starts with `h`) name a target. The entry's own name may
+    // also contain " link to ", so every reading of the line must keep the target inside.
+    listing.lines().filter(|line| line.starts_with('h'))
+        .all(|line| line.match_indices(" link to ").all(|(at, separator)| inside(line[at + separator.len()..].trim())))
 }
 
 /// The Python memory host's session projection (`state.db`) records the profile folder it belongs
@@ -335,6 +339,17 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_link_listing_targets_must_belong_to_the_selected_profile() {
+        let listing = "hrw-r--r-- work/notes-copy.txt link to work/notes.txt\n\
+                       hrw-r--r-- work/reference-copy.txt link to ./work/docs/reference.txt";
+        assert!(hard_link_targets_stay_in_profile(listing, "work"));
+
+        let listing = "hrw-r--r-- work/notes-copy.txt link to workbench/notes.txt";
+        assert!(!hard_link_targets_stay_in_profile(listing, "work"));
+    }
+
     #[test]
     fn import_at_the_original_path_leaves_native_memory_ready_for_fresh_enrollment() {
         let root = tempfile::tempdir().unwrap();
