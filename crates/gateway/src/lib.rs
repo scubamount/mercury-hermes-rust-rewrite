@@ -954,7 +954,8 @@ struct View {
     approvals: BTreeMap<String, Approval>,
     authority: Authority,
     sequence: u64,
-    replay: VecDeque<Value>,
+    /// Each event with the encoded length kept beside it, so eviction does not serialize it again.
+    replay: VecDeque<(Value, usize)>,
     replay_bytes: usize,
     evicted_through: u64,
     mutations: VecDeque<(String, String, Value)>,
@@ -969,7 +970,7 @@ impl View {
     }
 
     fn replay_after(&self, cursor: u64) -> impl Iterator<Item = &Value> {
-        self.replay.iter().filter(move |event| {
+        self.replay.iter().map(|(event, _)| event).filter(move |event| {
             event["seq"].as_u64().is_some_and(|seq| seq > cursor)
         })
     }
@@ -1362,25 +1363,31 @@ impl Shared {
         {
             params["admission_id"] = json!(admission);
         }
-        let size = params.to_string().len();
+        let encoded = params.to_string();
+        let size = encoded.len();
+        // A scoped peer only sees an approval payload projected, so build that once here;
+        // every other event, and every unscoped peer, shares the one frame.
+        let scoped_frame = kind.starts_with("approval.").then(|| {
+            json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, true)}).to_string()
+        });
         if size <= MAX_REPLAY_BYTES {
             view.replay_bytes += size;
-            view.replay.push_back(params.clone());
+            view.replay.push_back((params, size));
         } else {
             view.evicted_through = view.sequence;
         }
         while view.replay.len() > MAX_REPLAY_EVENTS || view.replay_bytes > MAX_REPLAY_BYTES {
-            if let Some(event) = view.replay.pop_front() {
-                view.replay_bytes -= event.to_string().len();
+            if let Some((event, size)) = view.replay.pop_front() {
+                view.replay_bytes -= size;
                 view.evicted_through = view.evicted_through.max(event["seq"].as_u64().unwrap_or(0));
             }
         }
-        let frame: Arc<str> = json!({"jsonrpc":"2.0","method":"event","params":params}).to_string().into();
+        let frame: Arc<str> = format!(r#"{{"jsonrpc":"2.0","method":"event","params":{encoded}}}"#).into();
         // Queueing is synchronous and ordered with the view.  A lagging subscription
         // is isolated by SocketEvents; it must not close the whole peer connection.
         for peer in lock(&session.peers).values() {
             let frame = if peer.scoped() {
-                json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, true)}).to_string().into()
+                scoped_frame.as_ref().map_or_else(|| frame.clone(), |frame| frame.as_str().into())
             } else {
                 frame.clone()
             };
@@ -4230,6 +4237,17 @@ mod scoped_projection_tests {
         assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
         let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
         assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+
+    #[test]
+    fn a_preframed_event_is_the_frame_json_would_have_built() {
+        // emit_locked writes the event frame with `format!` to reuse its encoded byte length.
+        // That is only safe while it matches what `json!` produced before.
+        let params = json!({"type":"message.delta","session_id":"s","payload":{"text":"hi"},"seq":1u64});
+        let encoded = params.to_string();
+        let preframed = format!(r#"{{"jsonrpc":"2.0","method":"event","params":{encoded}}}"#);
+        let built: Value = serde_json::from_str(&preframed).expect("the preframed event is JSON");
+        assert_eq!(built, json!({"jsonrpc":"2.0","method":"event","params":params}));
     }
 }
 

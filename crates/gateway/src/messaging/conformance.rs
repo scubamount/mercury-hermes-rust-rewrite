@@ -840,7 +840,7 @@ async fn channel_room_approval_override_is_reported_while_running_then_profile_m
     assert_eq!(active["running"], true);
     {
         let view = lock(&session.view);
-        let mut updates = view.replay.iter().filter(|event| {
+        let mut updates = view.replay.iter().map(|(event, _)| event).filter(|event| {
             event["type"] == "session.info" && event["payload"]["running"] == true
         });
         let preparing = updates.next().expect("session info while preparing");
