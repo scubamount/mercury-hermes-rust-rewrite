@@ -580,7 +580,8 @@ async fn delegation_runs_children_and_returns_their_answers() {
         let names: Vec<String> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
         let first_user = messages.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap_or_default().to_owned();
         let last = messages.last().unwrap().clone();
-        requests.lock().unwrap().push(json!({"child": first_user.starts_with("You are a subagent"), "tools": names}));
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        requests.lock().unwrap().push(json!({"child": first_user.starts_with("You are a subagent"), "tools": names, "model": model}));
         let chunks = if first_user.starts_with("You are a subagent") {
             let goal = first_user.split("Goal: ").nth(1).unwrap().lines().next().unwrap().to_owned();
             vec![json!({"choices":[{"index":0,"delta":{"content":format!("answer for {goal}")},"finish_reason":"stop"}]})]
@@ -619,6 +620,12 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")), "children cannot delegate");
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "skill_manage")), "children cannot stage managed skills");
     assert!(requests.iter().any(|r| r["child"] == false && r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")));
+    // Issue #99 R-04 is not built yet: a task cannot choose its own route, so every child inherits
+    // the parent's model exactly. Pin that, so adding per-task routes changes it deliberately.
+    let parent_model = requests.iter().find(|r| r["child"] == false).unwrap()["model"].as_str().unwrap().to_owned();
+    for child in requests.iter().filter(|r| r["child"] == true) {
+        assert_eq!(child["model"].as_str(), Some(parent_model.as_str()), "a child inherits the parent's route, {child}");
+    }
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
 
