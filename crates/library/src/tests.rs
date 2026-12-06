@@ -660,6 +660,8 @@ fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
     assert_ne!(library.create_session(None, None).unwrap().id, chat.id, "a chat with a turn is not a new one");
     let reopened = Library::open(temporary.path()).unwrap();
     assert!(reopened.session(&chat.id).unwrap().last_active.is_some());
+    let visible = reopened.list_sessions(&SessionQuery { hide_empty: true, ..Default::default() }).unwrap();
+    assert!(matches!(visible.as_slice(), [only] if only.id == chat.id), "the sidebar lists the saved chat, not the empty draft");
     assert_ne!(reopened.create_session(None, None).unwrap().id, chat.id);
 }
 
