@@ -5,7 +5,7 @@
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
@@ -29,6 +29,13 @@ fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile 
     Profile { name: name.into(), path: path.into(), is_default, is_bot, model: prefs["model"].as_str().unwrap_or_default().into(), skill_count, sessions }
 }
 
+fn write_profile_soul(profile: &Path, text: &str) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(profile)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(profile.join("SOUL.md"))?;
+    Ok(())
+}
+
 /// A profile's chat database inside its archive.
 const EXPORTED_DATABASE: &str = "mercury-export.db";
 /// `_APPLICATION_ID` and `_SCHEMA_VERSION` of the projection in python-host's compat.py.
@@ -47,12 +54,15 @@ impl Library {
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
-    pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
+    fn open_profiles_lock(&self) -> Result<fs::File> {
         let path = self.root().join("profiles.lock");
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
         }
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+        Ok(fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?)
+    }
+    pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
+        let lock = self.open_profiles_lock()?;
         lock.lock_exclusive()?;
         Ok(lock)
     }
@@ -85,12 +95,26 @@ impl Library {
         Ok(self.profiles_dir().join(name))
     }
     pub fn create_profile(&self, name: &str) -> Result<Profile> {
+        self.create_profile_with_soul(name, None)
+    }
+
+    /// Create a named profile, publishing it only after writing any initial instructions.
+    pub fn create_profile_with_soul(&self, name: &str, soul: Option<&str>) -> Result<Profile> {
         let _lock = self.lock_profiles()?;
         let path = self.profile_path(name)?;
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
-        self.ensure_profiles_dir()?;
-        fs::create_dir(&path).context("A profile with that name already exists")?;
+        let store = self.ensure_profiles_dir()?;
+        if let Some(text) = soul {
+            // A staging name isn't a valid profile name and won't appear in the registry list.
+            let staging = tempfile::Builder::new().prefix(".create-").tempdir_in(store)?;
+            let staged = staging.path().join(name);
+            fs::create_dir(&staged)?;
+            write_profile_soul(&staged, text)?;
+            fs::rename(&staged, &path).context("Could not add the profile")?;
+        } else {
+            fs::create_dir(&path).context("A profile with that name already exists")?;
+        }
         Ok(describe(name, &path, false, false))
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
@@ -133,11 +157,24 @@ impl Library {
     pub fn profile_soul(&self, name: &str) -> Result<String> { Ok(fs::read_to_string(self.profile_path(name)?.join("SOUL.md")).unwrap_or_default()) }
     pub fn set_profile_soul(&self, name: &str, text: &str) -> Result<()> {
         let path = self.profile_path(name)?;
-        fs::create_dir_all(&path)?;
-        let file = tempfile::NamedTempFile::new_in(&path)?;
-        fs::write(file.path(), text)?;
-        file.persist(path.join("SOUL.md"))?;
-        Ok(())
+        let _lock = if name == "default" {
+            None
+        } else {
+            // An export can hold the registry lock for a long time; the desktop saves synchronously.
+            let lock = self.open_profiles_lock()?;
+            match FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                    bail!("Profiles are busy; try saving SOUL.md again");
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let store = path.parent().expect("a named profile has a store directory");
+            ensure!(fs::symlink_metadata(store)?.file_type().is_dir(), "Profiles must be stored in a regular directory");
+            ensure!(fs::symlink_metadata(&path).context("No such profile")?.file_type().is_dir(), "The profile must be a regular directory");
+            Some(lock)
+        };
+        write_profile_soul(&path, text)
     }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
@@ -335,6 +372,98 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creating_a_profile_writes_initial_soul_without_overwriting_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let initial = "Préparer les notes.\n";
+        let work = library.create_profile_with_soul("work", Some(initial)).unwrap();
+        assert_eq!(fs::read_to_string(work.path.join("SOUL.md")).unwrap(), initial);
+
+        let notes = work.path.join("notes.md");
+        fs::write(&notes, "Keep these notes.").unwrap();
+        assert!(library.create_profile_with_soul("work", Some("Replacement.")).is_err());
+        assert_eq!(library.profile_soul("work").unwrap(), initial);
+        assert_eq!(fs::read_to_string(notes).unwrap(), "Keep these notes.");
+
+        let empty = library.create_profile_with_soul("empty", Some("")).unwrap();
+        assert_eq!(fs::read_to_string(empty.path.join("SOUL.md")).unwrap(), "");
+        let plain = library.create_profile("plain").unwrap();
+        assert!(!plain.path.join("SOUL.md").try_exists().unwrap());
+    }
+
+    #[test]
+    fn soul_saves_replace_named_and_default_text_at_a_custom_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("custom-library")).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let notes = work.join("notes.md");
+        fs::write(&notes, "Keep these notes.").unwrap();
+
+        library.set_profile_soul("default", "Default instructions.").unwrap();
+        library.set_profile_soul("work", "Instructions for work.").unwrap();
+        library.set_profile_soul("work", "Réviser.\n").unwrap();
+        assert_eq!(library.profile_soul("work").unwrap(), "Réviser.\n");
+        assert_eq!(library.profile_soul("default").unwrap(), "Default instructions.");
+
+        library.set_profile_soul("default", "你好。\n").unwrap();
+        assert_eq!(library.profile_soul("default").unwrap(), "你好。\n");
+        assert_eq!(library.profile_soul("work").unwrap(), "Réviser.\n");
+        assert_eq!(fs::read_to_string(notes).unwrap(), "Keep these notes.");
+    }
+
+    #[test]
+    fn a_stale_soul_selection_does_not_recreate_a_renamed_or_deleted_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        library.set_profile_soul("default", "Default instructions.").unwrap();
+        library.set_profile_soul("work", "Instructions for work.").unwrap();
+        fs::write(work.join("notes.md"), "Keep these notes.").unwrap();
+
+        library.rename_profile("work", "office").unwrap();
+        assert!(library.set_profile_soul("work", "Stale edit.").is_err());
+        assert!(!work.try_exists().unwrap());
+        assert_eq!(library.profile_soul("office").unwrap(), "Instructions for work.");
+        let office = library.profile_path("office").unwrap();
+        assert_eq!(fs::read_to_string(office.join("notes.md")).unwrap(), "Keep these notes.");
+
+        library.delete_profile("office").unwrap();
+        assert!(library.set_profile_soul("office", "Stale edit.").is_err());
+        assert!(!office.try_exists().unwrap());
+        assert_eq!(library.profile_soul("default").unwrap(), "Default instructions.");
+    }
+
+    #[test]
+    fn a_busy_profile_registry_defers_named_soul_saves_without_blocking_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        library.create_profile("work").unwrap();
+        library.set_profile_soul("work", "Original instructions.").unwrap();
+
+        let (default, named) = std::thread::scope(|scope| {
+            let lock = library.lock_profiles().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let library = &library;
+            scope.spawn(move || {
+                let default = library.set_profile_soul("default", "Default instructions.");
+                let named = library.set_profile_soul("work", "Updated instructions.");
+                send.send((default, named)).unwrap();
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+            drop(lock);
+            result.expect("both saves must return while the registry is locked")
+        });
+        default.unwrap();
+        assert!(named.unwrap_err().to_string().contains("try saving SOUL.md again"));
+        assert_eq!(library.profile_soul("default").unwrap(), "Default instructions.");
+        assert_eq!(library.profile_soul("work").unwrap(), "Original instructions.");
+
+        library.set_profile_soul("work", "Updated instructions.").unwrap();
+        assert_eq!(library.profile_soul("work").unwrap(), "Updated instructions.");
+    }
+
     #[test]
     fn import_at_the_original_path_leaves_native_memory_ready_for_fresh_enrollment() {
         let root = tempfile::tempdir().unwrap();

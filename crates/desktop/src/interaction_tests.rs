@@ -659,6 +659,66 @@ fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_sect
 }
 
 #[test]
+fn instructions_keep_unsaved_soul_text_when_profiles_are_busy_and_show_retry_success() {
+    use iced::widget::text_editor;
+    use profiles::{Action, Section};
+
+    isolated_ui_test(|| {
+        const ORIGINAL: &str = "Choose the scenic route.";
+        const UPDATED: &str = "Prefer short answers.";
+        const SAVED: &str = "SOUL.md saved. It applies from the next message.";
+        const BUSY: &str = "Profiles are busy; try saving SOUL.md again";
+        const DIRTY: &str = "Unsaved changes";
+
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        let profile = |app: &mut Hermes, action: Action| {
+            let _ = app.update(Message::Profile(action));
+        };
+        for action in [Action::New, Action::NewName("work".into()), Action::Create, Action::Settings(Some(Section::Instructions))] {
+            profile(&mut app, action);
+        }
+        let registry = app.library.as_ref().unwrap().registry().unwrap();
+        let soul = registry.profile_path("work").unwrap().join("SOUL.md");
+        let enter = |app: &mut Hermes, value: &str| {
+            profile(app, Action::Soul(text_editor::Action::SelectAll));
+            profile(app, Action::Soul(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(value.to_owned())))));
+        };
+
+        enter(&mut app, ORIGINAL);
+        profile(&mut app, Action::SaveSoul);
+        assert_eq!(std::fs::read_to_string(&soul).unwrap(), ORIGINAL);
+        assert!(texts(&app).iter().any(|t| t == SAVED));
+        enter(&mut app, UPDATED);
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(registry.root().join("profiles.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        std::thread::scope(|scope| {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                // Bound the lock hold so a regression to a blocking save fails instead of hanging.
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                drop(lock);
+            });
+            profile(&mut app, Action::SaveSoul);
+            drop(release);
+        });
+        let failed = texts(&app);
+        assert_eq!(failed.iter().filter(|t| *t == BUSY).count(), 1, "{failed:?}");
+        assert!(failed.iter().any(|t| t == DIRTY) && !failed.iter().any(|t| t == SAVED), "{failed:?}");
+        assert_eq!(std::fs::read_to_string(&soul).unwrap(), ORIGINAL);
+
+        profile(&mut app, Action::SaveSoul);
+        let succeeded = texts(&app);
+        assert_eq!(succeeded.iter().filter(|t| *t == SAVED).count(), 1, "{succeeded:?}");
+        assert!(!succeeded.iter().any(|t| t == BUSY || t == DIRTY), "{succeeded:?}");
+        assert_eq!(std::fs::read_to_string(&soul).unwrap(), UPDATED);
+    });
+}
+
+#[test]
 fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_ideas_brings_them_back() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
