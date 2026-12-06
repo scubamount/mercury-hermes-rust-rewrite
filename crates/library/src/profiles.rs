@@ -476,6 +476,34 @@ mod tests {
         library.create_profile("lonely").unwrap();
     }
 
+    #[test]
+    fn a_two_folder_archive_publishes_nothing_and_allows_a_single_folder_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let profiles = library.ensure_profiles_dir().unwrap();
+        let source = dir.path().join("source");
+        for (name, marker) in [("work", "work notes"), ("personal", "personal notes")] {
+            let folder = source.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("marker.txt"), marker).unwrap();
+        }
+
+        let multiple = dir.path().join("multiple.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&multiple).arg("-C").arg(&source)
+            .args(["work", "personal"]).status().unwrap().success());
+        let error = library.import_profile(&multiple).unwrap_err();
+        assert_eq!(error.to_string(), "A profile archive holds exactly one profile folder");
+        assert!(fs::read_dir(&profiles).unwrap().next().is_none(), "the rejected import must leave the profiles directory empty");
+
+        fs::write(source.join("work/marker.txt"), "updated work notes").unwrap();
+        let single = dir.path().join("work.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&single).arg("-C").arg(&source)
+            .arg("work").status().unwrap().success());
+        assert_eq!(library.import_profile(&single).unwrap(), "work");
+        let imported = library.profile_path("work").unwrap();
+        assert_eq!(fs::read_to_string(imported.join("marker.txt")).unwrap(), "updated work notes");
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_archives_import_without_reaching_outside_the_profile() {
