@@ -8,10 +8,52 @@ use crate::{CancellationToken, Config, Entry, Event, Session, Status};
 use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{future::Future, path::{Path, PathBuf}, pin::Pin, sync::Arc};
+use std::{future::Future, io::Write, path::{Path, PathBuf}, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 pub const MAX_TASKS: usize = 6;
 pub const MAX_CONCURRENT: usize = 3;
+
+/// A child's status is durable, so a client that reconnects after the turn or after a restart can
+/// read what each child did instead of only the parent's saved tool result (issue #99, R-05).
+/// Records live beside the child transcripts under `<profile>/subagents/`; a separate file name
+/// keeps them apart from the session directories and from the `subagents/` listing itself.
+fn outcome_path(profile_root: &Path, progress: &Progress) -> PathBuf {
+    profile_root.join("subagents").join(format!("{}.outcome.json", progress.id))
+}
+
+fn save_outcome(profile_root: &Path, progress: &Progress) {
+    let path = outcome_path(profile_root, progress);
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        // Write a sibling and rename over the record: a reader never sees half a document, which
+        // matters because the reader is what a restart trusts.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let temp = path.with_extension(format!("json.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::File::create(&temp)?.write_all(&serde_json::to_vec(progress)?)?;
+        std::fs::rename(&temp, &path).inspect_err(|_| { let _ = std::fs::remove_file(&temp); })
+    };
+    // A status record is a courtesy to a reconnecting client; losing one must not fail a child.
+    if let Err(e) = write() { eprintln!("could not save a delegation outcome: {e}"); }
+}
+
+/// Read back the durable outcomes for one profile. Any record still `queued` or `running` belongs
+/// to work a restart cut short, so it reads as `interrupted`: an explicit recoverable state rather
+/// than a child that silently vanished.
+pub fn outcomes(profile_root: &Path) -> Vec<Progress> {
+    let dir = profile_root.join("subagents");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut outcomes: Vec<Progress> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".outcome.json"))
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<Progress>(&bytes).ok())
+        .collect();
+    for outcome in &mut outcomes {
+        if matches!(outcome.status.as_str(), "queued" | "running") { outcome.status = "interrupted".into(); }
+    }
+    outcomes.sort_by(|a, b| a.delegation_id.cmp(&b.delegation_id).then(a.task_index.cmp(&b.task_index)));
+    outcomes
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Progress {
@@ -48,7 +90,7 @@ async fn delegate_inner(args: &Value, config: Config, options: crate::models::Ge
         id: format!("{delegation}-{i}"), delegation_id: delegation.clone(), goal: goal.clone(), status: "queued".into(), task_index: i, task_count: count,
         started_at: now(), updated_at: now(), session_dir: profile_root.join("subagents").join(format!("{delegation}-{i}")), model: config.model.clone(), ..Default::default()
     }).collect();
-    for p in &progress { let _ = events.send(Event::Subagent(p.clone())).await; }
+    for p in &progress { save_outcome(profile_root, p); let _ = events.send(Event::Subagent(p.clone())).await; }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
     let runs = tasks.into_iter().zip(progress.iter_mut()).map(|((goal, context), progress)| {
         let (config, options, semaphore, cancel, processes) = (config.clone(), options.clone(), semaphore.clone(), cancel.clone(), processes.clone());
@@ -104,6 +146,43 @@ fn delegation_tasks_validate_before_normalizing() {
 fn child_prompt(goal: &str, context: &str) -> String {
     crate::references::inert(&format!("You are a subagent working for Hermes on one task. Work independently with your tools, then end with a concise final answer for the parent agent.\n\nGoal: {goal}{}",
         if context.is_empty() { String::new() } else { format!("\n\nContext:\n{context}") }))
+}
+
+#[cfg(test)]
+#[test]
+fn a_child_cut_short_by_a_restart_reads_interrupted() {
+    let profile = tempfile::tempdir().unwrap();
+    let finished = Progress { id: "d-0".into(), delegation_id: "d".into(), status: "completed".into(), summary: Some("done".into()), ..Default::default() };
+    let running = Progress { id: "d-1".into(), delegation_id: "d".into(), task_index: 1, status: "running".into(), ..Default::default() };
+    let queued = Progress { id: "d-2".into(), delegation_id: "d".into(), task_index: 2, status: "queued".into(), ..Default::default() };
+    for outcome in [&finished, &running, &queued] { save_outcome(profile.path(), outcome); }
+    let read = outcomes(profile.path());
+    assert_eq!(read.len(), 3, "every record is read back");
+    assert_eq!(read.iter().find(|o| o.id == "d-0").unwrap().status, "completed", "a finished child keeps its status");
+    assert_eq!(read.iter().find(|o| o.id == "d-1").unwrap().status, "interrupted", "running work a restart cut short is interrupted");
+    assert_eq!(read.iter().find(|o| o.id == "d-2").unwrap().status, "interrupted", "queued work a restart never started is interrupted");
+}
+
+#[cfg(test)]
+#[test]
+fn a_torn_or_foreign_record_is_skipped_rather_than_failing_the_read() {
+    let profile = tempfile::tempdir().unwrap();
+    let outcome = Progress { id: "d-0".into(), delegation_id: "d".into(), status: "completed".into(), ..Default::default() };
+    save_outcome(profile.path(), &outcome);
+    let dir = profile.path().join("subagents");
+    std::fs::write(dir.join("d-9.outcome.json"), b"{\"id\":\"d-9\",").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"unrelated").unwrap();
+    std::fs::create_dir_all(dir.join("d-8")).unwrap();
+    let read = outcomes(profile.path());
+    assert_eq!(read.len(), 1, "only the well-formed record is returned: {read:?}");
+    assert_eq!(read[0].id, "d-0");
+}
+
+#[cfg(test)]
+#[test]
+fn a_profile_that_never_delegated_reads_no_outcomes() {
+    let profile = tempfile::tempdir().unwrap();
+    assert!(outcomes(profile.path()).is_empty(), "an absent subagents folder is empty, not an error");
 }
 
 #[cfg(test)]
@@ -176,5 +255,6 @@ async fn run_child(goal: String, context: String, progress: &mut Progress, confi
         (_, Some(Status::Failed(why))) => fail(progress, why),
         _ => fail(progress, "The subagent stopped without an answer".into()),
     }
+    save_outcome(profile_root, progress);
     let _ = events.send(Event::Subagent(progress.clone())).await;
 }
