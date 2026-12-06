@@ -8,6 +8,11 @@ use std::{
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
+/// How long a cancelled turn waits for one already-dispatched hosted effect to settle. A model or
+/// external tool may take minutes to answer; this keeps Stop responsive without cutting a quick
+/// effect short. When it expires the effect is reported unconfirmed rather than waited out.
+const DRAIN: Duration = Duration::from_secs(30);
+
 tokio::task_local! {
     static HOSTED: Arc<Lease>;
 }
@@ -110,6 +115,16 @@ pub(crate) async fn drive<T>(
     cancel: &CancellationToken,
     run: impl Future<Output = T>,
 ) -> std::result::Result<Option<T>, HostedEffectUnconfirmed> {
+    drive_within(expires_at_ms, cancel, DRAIN, run).await
+}
+
+/// `drive`, with an explicit post-cancel drain bound so a test can use a short one.
+pub(crate) async fn drive_within<T>(
+    expires_at_ms: Option<i64>,
+    cancel: &CancellationToken,
+    drain: Duration,
+    run: impl Future<Output = T>,
+) -> std::result::Result<Option<T>, HostedEffectUnconfirmed> {
     let Some(expires_at_ms) = expires_at_ms else {
         return Ok(tokio::select! {
             biased;
@@ -142,9 +157,12 @@ pub(crate) async fn drive<T>(
         },
     }
     if lease.active.load(Ordering::Relaxed) != 0 {
-        // Dropping this future could detach a blocking task or an external call.
-        // The same scope refuses new dispatches while the existing one settles.
-        run.await;
+        // Dropping this future could detach a blocking task or an external call, so it is polled
+        // to completion or, past the bound, reported unconfirmed; the scope still refuses new
+        // dispatches while the existing one settles.
+        if tokio::time::timeout(drain, &mut run).await.is_err() {
+            lease.mark_unconfirmed();
+        }
     }
     lease.confirm_effects()?;
     Ok(None)
@@ -154,6 +172,33 @@ pub(crate) async fn drive<T>(
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn a_stalled_effect_is_reported_unconfirmed_instead_of_holding_the_turn() {
+        let cancel = CancellationToken::new();
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = oneshot::channel::<()>();
+        let worker = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                drive_within(Some(chrono::Utc::now().timestamp_millis() + 3_600_000), &cancel, Duration::from_millis(50), async {
+                    let effect = enter().unwrap();
+                    started.send(()).unwrap();
+                    // Stand in for an external tool that never answers; `release` keeps it alive.
+                    let _ = blocked.await;
+                    drop(effect);
+                }).await
+            }
+        });
+        entered.await.unwrap();
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        // Past the bound the turn settles as unconfirmed rather than waiting out the tool.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(worker.is_finished(), "the turn does not wait for a stalled effect");
+        assert!(matches!(worker.await.unwrap(), Err(HostedEffectUnconfirmed)));
+        drop(release);
+    }
 
     #[tokio::test]
     async fn cancellation_drains_dispatched_work_but_refuses_another_effect() {
