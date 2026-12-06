@@ -5,7 +5,7 @@
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{ffi::OsStr, fs, io::ErrorKind, path::{Path, PathBuf}, process::Command};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
@@ -159,21 +159,22 @@ impl Library {
             // then takes the chosen name.
             let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
             let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?.into_temp_path();
-            // The snapshot replaces only the top-level SQLite files. A tar exclusion pattern
-            // would also drop user files with those names inside workspace folders.
-            let mut members = Vec::new();
-            for entry in fs::read_dir(&profile)? {
-                let entry = entry?.file_name();
-                let suffix = entry.to_str().and_then(|name| name.strip_prefix(hermes_engine::db::FILE));
-                if !matches!(suffix, Some("" | "-wal" | "-shm" | "-journal" | ".setup")) {
-                    members.push(Path::new(name).join(entry));
+            let status = (|| {
+                // Only the top-level SQLite files are replaced by the snapshot; tar exclusions
+                // would also drop user files with those names inside workspace folders.
+                let mut members = Vec::new();
+                for entry in fs::read_dir(&profile)? {
+                    let filename = entry?.file_name();
+                    if !is_live_database_member(&profile, &filename)? {
+                        members.push(Path::new(name).join(filename));
+                    }
                 }
-            }
-            if members.is_empty() { members.push(PathBuf::from(name)); }
-            // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
-            let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
+                if members.is_empty() { members.push(PathBuf::from(name)); }
+                // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
+                Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status().context("tar is not available")
+            })();
             let _ = fs::remove_file(&copy);
-            ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
+            ensure!(status?.success(), "Could not write the profile archive");
             Ok(archive)
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
@@ -237,6 +238,29 @@ impl Library {
         rebind_projection(&unpacked, &profile)?;
         fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
         Ok(name.to_string())
+    }
+}
+
+fn is_live_database_member(profile: &Path, name: &OsStr) -> Result<bool> {
+    let database = hermes_engine::db::FILE;
+    let Some((prefix, suffix)) = name.to_str().and_then(|name| name.split_at_checked(database.len())) else {
+        return Ok(false);
+    };
+    if !prefix.eq_ignore_ascii_case(database) { return Ok(false); }
+    let Some(managed_suffix) = ["", "-wal", "-shm", "-journal", ".setup"].into_iter().find(|managed| suffix.eq_ignore_ascii_case(managed)) else {
+        return Ok(false);
+    };
+    if prefix == database && suffix == managed_suffix { return Ok(true); }
+
+    // A case-insensitive directory can list a managed file under a different spelling.
+    // In a case-sensitive directory that spelling can name a separate user file.
+    let mut managed = profile.join(database);
+    managed.as_mut_os_string().push(managed_suffix);
+    let listed = profile.join(name);
+    match same_file::is_same_file(&managed, &listed) {
+        Ok(same) => Ok(same),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Could not compare {} and {}", managed.display(), listed.display())),
     }
 }
 
@@ -530,6 +554,7 @@ mod tests {
         let workspace = chat.directory.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("mercury.db.notes"), "important").unwrap();
+        fs::write(workspace.join("mercury.db-wal"), "workspace notes").unwrap();
         fs::write(named.path.join("mercury.db-wal.notes"), "not a journal").unwrap();
         fs::write(named.path.join("mercury.db.notes"), "top-level notes").unwrap();
         fs::write(named.path.join("a link to notes.txt"), "notes").unwrap();
@@ -540,7 +565,8 @@ mod tests {
         target.import_profile(&archive).unwrap();
         let home = target.profile_path("work").unwrap();
         let restored = Library::open(&home).unwrap().session(&chat.id).unwrap().directory.join("workspace");
-        assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important", "a nested file with the database's name");
+        assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important");
+        assert_eq!(fs::read_to_string(restored.join("mercury.db-wal")).unwrap(), "workspace notes", "a nested file with a managed database name");
         assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
         assert_eq!(fs::read_to_string(home.join("mercury.db.notes")).expect("restored top-level mercury.db.notes"), "top-level notes");
         assert_eq!(fs::read_to_string(home.join("mercury.db-wal.notes")).unwrap(), "not a journal");
@@ -555,6 +581,47 @@ mod tests {
         }
         let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn an_export_omits_case_aliases_and_keeps_distinct_case_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let profile = library.create_profile("work").unwrap().path;
+        drop(hermes_engine::db::open(&profile).unwrap());
+        let names = [("mercury.db-wal", "mercury.db-WAL"), ("mercury.db.setup", "mercury.db.SETUP")];
+        let aliases = match fs::metadata(profile.join(names[0].1)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => panic!("{error}"),
+        };
+        for (managed, variant) in names {
+            assert!(profile.join(managed).is_file(), "missing live database member {managed}");
+            if aliases {
+                // An intermediate name reliably updates the recorded spelling on Windows too.
+                let intermediate = profile.join("recase");
+                fs::rename(profile.join(managed), &intermediate).unwrap();
+                fs::rename(&intermediate, profile.join(variant)).unwrap();
+            } else {
+                fs::write(profile.join(variant), "ordinary file").unwrap();
+            }
+        }
+        let _database = hermes_engine::db::open(&profile).unwrap();
+        for (_, variant) in names {
+            assert!(fs::read_dir(&profile).unwrap().any(|entry| entry.unwrap().file_name() == variant),
+                "fixture must list the alternate spelling {variant}");
+        }
+
+        let archive = dir.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        let listing = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(listing.status.success());
+        let entries = std::str::from_utf8(&listing.stdout).unwrap();
+        for (managed, variant) in names {
+            assert!(!entries.lines().any(|entry| entry == format!("work/{managed}")));
+            assert_eq!(entries.lines().any(|entry| entry == format!("work/{variant}")), !aliases,
+                "unexpected archive membership for {variant}\n{entries}");
+        }
     }
 
     #[test]
