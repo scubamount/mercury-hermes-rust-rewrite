@@ -620,6 +620,18 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "skill_manage")), "children cannot stage managed skills");
     assert!(requests.iter().any(|r| r["child"] == false && r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")));
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
+    // Issue #99 (R-05): those child transcripts are not catalogued, so a client that reconnects after
+    // the turn, or after a restart, cannot enumerate them or read a child's status. This pins the
+    // present behaviour so the durability design changes it deliberately rather than by accident.
+    // The engine writes no catalog of its own (the library owns that), so from here the check is
+    // structural: the children exist as directories and nothing records them as catalog sessions.
+    assert!(!dir.path().join("library.json").exists(), "the engine writes no catalog record for a child");
+    for entry in std::fs::read_dir(dir.path().join("subagents")).unwrap() {
+        let child = entry.unwrap().path();
+        assert!(child.is_dir(), "a child is a session directory, not a catalog entry: {child:?}");
+        let turns = hermes_engine::conversation_turns(&child).unwrap_or(0);
+        assert!(turns > 0, "the child's transcript is saved on disk: {child:?}");
+    }
 }
 
 /// The endpoint reports no window and refuses long requests, as local model servers do.
