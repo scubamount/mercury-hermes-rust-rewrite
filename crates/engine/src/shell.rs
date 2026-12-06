@@ -90,6 +90,11 @@ impl Command {
             })
             .ok_or(Error::Failed)?;
 
+        // Operand preflight needs an available, canonical launch directory.
+        if !cwd.is_absolute() || !cwd.is_dir() || cwd.canonicalize().ok().as_deref() != Some(cwd) {
+            return Err(Error::CwdUnavailable);
+        }
+
         #[cfg(windows)]
         let more = shell.with_file_name("more.com");
         // Windows ships MORE as a COM executable. Launch that single validated
@@ -129,9 +134,6 @@ impl Command {
             && !policy::allows_with_context(&self.script, &context)
         {
             return Err(Error::Unsupported);
-        }
-        if !cwd.is_absolute() || !cwd.is_dir() || cwd.canonicalize().ok().as_deref() != Some(cwd) {
-            return Err(Error::CwdUnavailable);
         }
         #[cfg(windows)]
         if let Some(search) = findstr {
@@ -436,6 +438,20 @@ mod tests {
     fn rejects_empty_and_nul_input() {
         assert!(matches!(Command::parse("  "), Err(Error::Invalid)));
         assert!(matches!(Command::parse("echo a\0b"), Err(Error::Invalid)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_writes_report_missing_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().canonicalize().unwrap().join("missing");
+        for script in ["mkdir -p reports", "touch notes.txt"] {
+            assert_eq!(
+                Command::parse(script).unwrap().check(&missing),
+                Err(Error::CwdUnavailable),
+                "{script}"
+            );
+        }
     }
 
     #[test]

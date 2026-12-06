@@ -4,7 +4,7 @@
 //! command forms and shell operators whose interpretation is known on each platform.
 //! Capture must select the native interpreter and provide a trusted executable search path.
 
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, fs, io, path::Path};
 
 #[path = "policy/cmd_control.rs"]
 mod cmd_control;
@@ -292,6 +292,7 @@ fn allows_for(command: &str, shell: Shell, context: Option<&Context<'_>>) -> boo
     let mut can_end = false;
     let mut has_pipe = false;
     let mut cmd_pipe_reparse_risk = cmd_bang;
+    let mut posix_write_cwd = context.map(|context| context.cwd);
     loop {
         let before = source.rest;
         match source.next() {
@@ -331,8 +332,13 @@ fn allows_for(command: &str, shell: Shell, context: Option<&Context<'_>>) -> boo
             Ok(Some(token @ (Token::Newline | Token::End | Token::Join | Token::Pipe)))
                 if !words.is_empty() =>
             {
-                if !allowed_command(&words, shell, context) {
+                if !allowed_stage(&words, shell, context, posix_write_cwd) {
                     return false;
+                }
+                if shell == Shell::Posix && words[0].0 == "cd" {
+                    // Do not guess whether a prior cd ran or succeeded. Only
+                    // mkdir and touch need a known effective cwd for preflight.
+                    posix_write_cwd = None;
                 }
                 words.clear();
                 has_pipe |= matches!(token, Token::Pipe);
@@ -346,7 +352,7 @@ fn allows_for(command: &str, shell: Shell, context: Option<&Context<'_>>) -> boo
                         return false;
                     }
                 } else {
-                    if !allowed_command(&words, shell, context) {
+                    if !allowed_stage(&words, shell, context, posix_write_cwd) {
                         return false;
                     }
                     stages.push(stage_start);
@@ -539,6 +545,15 @@ fn allowed_command(
     shell: Shell,
     context: Option<&Context<'_>>,
 ) -> bool {
+    allowed_stage(words, shell, context, None)
+}
+
+fn allowed_stage(
+    words: &[(&str, Option<char>)],
+    shell: Shell,
+    context: Option<&Context<'_>>,
+    posix_write_cwd: Option<&Path>,
+) -> bool {
     let [(name, name_quote), args @ ..] = words else {
         return false;
     };
@@ -605,7 +620,7 @@ fn allowed_command(
             .zip(options.read_tool("rg"))
             .is_some_and(|(context, options)| allowed_ripgrep(&args, context, options, shell)),
         None => match shell {
-            Shell::Posix => allowed_posix(name, &args),
+            Shell::Posix => allowed_posix(name, &args, posix_write_cwd),
             Shell::Cmd => allowed_cmd(&name.to_ascii_lowercase(), &args),
         },
     }
@@ -953,7 +968,7 @@ fn credential_variable(name: &str) -> bool {
     })
 }
 
-fn allowed_posix(name: &str, args: &[&str]) -> bool {
+fn allowed_posix(name: &str, args: &[&str], write_cwd: Option<&Path>) -> bool {
     match name {
         "echo" => true,
         "printf" => args.first().is_some_and(|format| printf_format(format)),
@@ -983,10 +998,8 @@ fn allowed_posix(name: &str, args: &[&str]) -> bool {
             }
             paths => file_operands(paths),
         },
-        "mkdir" | "touch" => match args {
-            ["-p", paths @ ..] if name == "mkdir" => !paths.is_empty() && write_operands(paths),
-            paths => !paths.is_empty() && write_operands(paths),
-        },
+        "mkdir" => write_operands(args.strip_prefix(&["-p"]).unwrap_or(args), write_cwd, true),
+        "touch" => write_operands(args, write_cwd, false),
         _ => false,
     }
 }
@@ -1039,9 +1052,45 @@ fn file_operands(args: &[&str]) -> bool {
     args.iter().all(|path| read_path(path, Shell::Posix))
 }
 
-fn write_operands(args: &[&str]) -> bool {
-    args.iter()
-        .all(|path| relative_path(path, Shell::Posix, false))
+fn write_operands(args: &[&str], cwd: Option<&Path>, directory_operand: bool) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    !args.is_empty()
+        && args.iter().all(|path| {
+            relative_path(path, Shell::Posix, false)
+                && workspace_write_path(cwd, path, directory_operand)
+        })
+}
+
+// Snapshot preflight, not race-free containment: paths may change before the
+// native shell opens them, including during an earlier stage of the command.
+fn workspace_write_path(workspace: &Path, operand: &str, directory_operand: bool) -> bool {
+    let mut current = workspace.to_path_buf();
+    let path = operand.strip_prefix("./").unwrap_or(operand);
+    let mut components = path.split('/').peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        let entry = match fs::symlink_metadata(&current) {
+            Ok(entry) => entry,
+            // Only a missing suffix can be new, including a parent that an
+            // earlier mkdir or mkdir -p may create.
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        };
+        let directory_required = directory_operand || components.peek().is_some();
+        if entry.is_symlink() {
+            let Ok(resolved) = current.canonicalize() else {
+                return false;
+            };
+            if !resolved.starts_with(workspace) || (directory_required && !resolved.is_dir()) {
+                return false;
+            }
+            current = resolved;
+        } else if directory_required && !entry.is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validate an absolute spelling using the same rules as its relative spelling
@@ -1168,7 +1217,6 @@ mod tests {
         }
         for (shell, command) in [
             (Shell::Posix, "echo no > .gitignore"),
-            (Shell::Posix, "touch .gitignore"),
             (Shell::Posix, "cat config.yaml"),
             (Shell::Posix, "cat .env"),
             (Shell::Posix, "cat ../.ssh/id_rsa"),
@@ -1365,12 +1413,49 @@ mod tests {
             "pwd; ls -la; exit 3",
             "printf '%s\\n' 'use | literally' >&2",
             "printf '%s\\n' alpha beta | grep -F alpha > 'out file.txt' && cat 'out file.txt'",
-            "mkdir -p reports && touch reports/summary.txt; wc -l < reports/summary.txt",
             "echo 'a $literal and home ~' >> ./log.txt\nsort -u log.txt | head -n 1",
             "echo test |\n cat",
             "false || echo fallback",
         ] {
             assert!(allows_for(command, Shell::Posix, None), "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_preflights_workspace_write_operands() {
+        use crate::shell::{Command, Error};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        fs::create_dir(cwd.join("reports")).unwrap();
+        fs::write(cwd.join("reports/notes.txt"), "ordinary fixture").unwrap();
+
+        for command in [
+            "mkdir new",
+            "mkdir -p reports reports/new/nested",
+            "touch ./reports/notes.txt reports/summary.txt",
+            "mkdir -p generated && touch generated/summary.txt; wc -l < generated/summary.txt",
+            "touch reports/summary.txt; cd reports && cat notes.txt",
+        ] {
+            assert_eq!(
+                Command::parse(command).unwrap().check(&cwd),
+                Ok(()),
+                "{command}"
+            );
+        }
+        for command in [
+            "touch .gitignore",
+            "mkdir -p reports/notes.txt",
+            "mkdir reports/notes.txt/child",
+            "touch reports/summary.txt reports/notes.txt/child",
+            "cd reports && touch notes.txt/child",
+        ] {
+            assert_eq!(
+                Command::parse(command).unwrap().check(&cwd),
+                Err(Error::Unsupported),
+                "{command}"
+            );
         }
     }
 
