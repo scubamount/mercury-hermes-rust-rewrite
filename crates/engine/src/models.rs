@@ -583,6 +583,34 @@ mod tests {
         body
     }
     #[test]
+    #[test]
+    fn every_effort_level_has_a_defined_wire_value_on_each_wire() {
+        // The desktop offers none..ultra. Whatever is picked must reach the request with a defined
+        // value on all three wires, and the two internal levels above high must both clamp (ultra
+        // is internal, so no declared wire set may carry it).
+        for (level, wire) in [
+            ("none", "none"), ("minimal", "minimal"), ("low", "low"), ("medium", "medium"),
+            ("high", "high"), ("xhigh", "xhigh"), ("max", "max"), ("ultra", "max"),
+        ] {
+            let chat = body(GenerationOptions { reasoning_effort: Some(level.into()), ..Default::default() });
+            assert_eq!(chat["reasoning_effort"], wire, "chat wire, {level}");
+            let object = body(GenerationOptions { reasoning_effort: Some(level.into()), reasoning_object: true, ..Default::default() });
+            // `none` is the one level that becomes an explicit disable on the object wire.
+            let expected = if level == "none" { json!({"enabled": false}) } else { json!({"effort": wire}) };
+            assert_eq!(object["reasoning"], expected, "object wire, {level}");
+            let mut responses = serde_json::json!({});
+            GenerationOptions { reasoning_effort: Some(level.into()), ..Default::default() }.apply_responses(&mut responses).unwrap();
+            assert_eq!(responses["reasoning"], json!({"effort": wire}), "responses wire, {level}");
+        }
+        // No declared wire value is the internal level.
+        for level in ["none","minimal","low","medium","high","xhigh","max","ultra"] {
+            let chat = body(GenerationOptions { reasoning_effort: Some(level.into()), ..Default::default() });
+            assert_ne!(chat["reasoning_effort"], "ultra", "ultra is internal");
+        }
+        // An unknown level is refused rather than sent.
+        assert!(GenerationOptions { reasoning_effort: Some("turbo".into()), ..Default::default() }.validate().is_err());
+    }
+
     fn picked_effort_reaches_the_request() {
         let high = GenerationOptions { reasoning_effort: Some("high".into()), ..Default::default() };
         assert_eq!(body(high.clone())["reasoning_effort"], "high");
