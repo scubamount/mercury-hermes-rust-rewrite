@@ -37,6 +37,39 @@ async fn ready(home: &Path) -> owner::OwnerConnection {
     support::wait_for_owner(home, Duration::from_secs(10)).await
 }
 
+/// Issue #99 (R-05): a client that reconnects after the turn, or after a restart, asks the gateway for
+/// the delegated children's durable records. This drives the real owner socket, not the dispatch path.
+#[tokio::test]
+async fn a_reconnecting_client_reads_delegation_outcomes_over_the_owner_socket() {
+    use hermes_engine::subagents::Progress;
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    // The engine writes these under the profile the gateway runs on; write them the same way.
+    let subagents = dir.path().join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let records = [
+        Progress { id: "d-0".into(), delegation_id: "d".into(), goal: "sum the log".into(), status: "completed".into(), summary: Some("42".into()), session_dir: subagents.join("d-0"), model: "owner-test".into(), ..Default::default() },
+        Progress { id: "d-1".into(), delegation_id: "d".into(), goal: "count restarts".into(), status: "running".into(), task_index: 1, session_dir: subagents.join("d-1"), model: "owner-test".into(), ..Default::default() },
+    ];
+    for record in &records {
+        std::fs::write(subagents.join(format!("{}.outcome.json", record.id)), serde_json::to_vec(record).unwrap()).unwrap();
+    }
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    // A fresh client process, as a reconnect would start: no state carried from the writer.
+    let reply = client.request("delegation.outcomes", json!({})).await.unwrap();
+    assert_eq!(reply["count"], 2, "both children are reported: {reply}");
+    let outcomes = reply["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes[0]["status"], "completed", "a finished child keeps its answer");
+    assert_eq!(outcomes[0]["summary"], "42");
+    assert_eq!(outcomes[1]["status"], "interrupted", "work a restart cut short reads interrupted, not running");
+    client.close();
+    // `work` is a Process: dropping it kills and reaps the gateway.
+    drop(work);
+}
+
 #[tokio::test]
 async fn managed_skill_cli_uses_the_private_owner_and_exact_review() {
     use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};

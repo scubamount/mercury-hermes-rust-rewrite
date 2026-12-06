@@ -1069,7 +1069,9 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 141);
+        // 142 after `delegation.outcomes` (issue #99 R-05). This literal is a deliberate speed bump:
+        // adding an advertised method should make someone read the classifier below.
+        assert_eq!(methods.len(), 142);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

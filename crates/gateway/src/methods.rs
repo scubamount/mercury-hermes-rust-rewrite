@@ -1054,7 +1054,7 @@ mod tests {
         server.abort();
     }
 
-    fn peer(local_native: bool) -> Peer {
+    pub(crate) fn peer(local_native: bool) -> Peer {
         Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
     }
 
@@ -1226,6 +1226,64 @@ mod tests {
         assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
         assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_client_reads_delegation_outcomes_through_the_gateway() {
+        // Issue #99 (R-05): the engine records each delegated child under <profile>/subagents, so a
+        // client that reconnects after the turn or after a restart must be able to read them here.
+        // Build the records from the engine's own type, so the shape can never drift from the writer.
+        use hermes_engine::subagents::Progress;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let root = shared.library.root().to_owned();
+        let mine = peer(true);
+        // A delegation whose first child finished before the restart and whose second was cut short.
+        let records = [
+            Progress { id: "d-0".into(), delegation_id: "d".into(), goal: "sum the log".into(), status: "completed".into(), task_index: 0, task_count: 2, started_at: 1, updated_at: 2, summary: Some("42".into()), session_dir: root.join("subagents/d-0"), model: "fixture".into(), ..Default::default() },
+            Progress { id: "d-1".into(), delegation_id: "d".into(), goal: "count the restarts".into(), status: "running".into(), task_index: 1, task_count: 2, started_at: 1, updated_at: 2, session_dir: root.join("subagents/d-1"), model: "fixture".into(), ..Default::default() },
+        ];
+        fs::create_dir_all(root.join("subagents")).unwrap();
+        for record in &records {
+            fs::write(root.join("subagents").join(format!("{}.outcome.json", record.id)), serde_json::to_vec(record).unwrap()).unwrap();
+        }
+        // A peer whose grant covers one session cannot read a profile-wide list: dispatch requires a
+        // session_id for every non-Discover operation that carries a grant (lib.rs), and this method
+        // takes none. So a session-scoped route stays unable to see other delegations.
+        let mut scoped = peer(false);
+        scoped.principal = Some(permissions::Principal::scoped(
+            shared.profile_id.clone(),
+            permissions::SessionGrant { actor: "peer".into(), sessions: ["other".to_owned()].into(), operations: [permissions::SessionOperation::Read].into() },
+        ));
+        assert!(shared.dispatch("delegation.outcomes", &json!({}), &scoped).await.is_err(), "a session-scoped grant cannot read the profile's delegations");
+        // Prove the classification directly: via dispatch alone, Discover and Read are indistinguishable
+        // here (both end in a denial for this grant), so this is what actually pins it as a profile-level
+        // read. A `Discover` grant is refused, which a Discover classification would allow.
+        assert_eq!(permissions::operation("delegation.outcomes"), Some(permissions::SessionOperation::Read), "a reconnecting client needs Read, not bare discovery");
+        let mut discovery_only = peer(false);
+        discovery_only.principal = Some(permissions::Principal::scoped(
+            shared.profile_id.clone(),
+            permissions::SessionGrant { actor: "peer".into(), sessions: ["other".to_owned()].into(), operations: [permissions::SessionOperation::Discover].into() },
+        ));
+        assert!(shared.dispatch("delegation.outcomes", &json!({}), &discovery_only).await.is_err(), "discovery alone does not reveal a profile's delegations");
+        let reply = shared.dispatch("delegation.outcomes", &json!({}), &mine).await.unwrap();
+        assert_eq!(reply["count"], 2, "both children are reported: {reply}");
+        let outcomes = reply["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes[0]["status"], "completed", "a finished child keeps its status and answer");
+        assert_eq!(outcomes[0]["summary"], "42");
+        assert_eq!(outcomes[1]["status"], "interrupted", "work a restart cut short reads interrupted, not running");
+        // A profile that never delegated answers an empty list rather than an error.
+        fs::remove_dir_all(root.join("subagents")).unwrap();
+        assert_eq!(shared.dispatch("delegation.outcomes", &json!({}), &mine).await.unwrap()["count"], 0);
         gateway.shutdown().await.unwrap();
     }
 
