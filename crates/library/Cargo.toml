@@ -10,6 +10,7 @@ hermes-engine = { path = "../engine" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fs2 = "0.4"
 rusqlite = { version = "0.43", features = ["bundled", "limits"] }
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
