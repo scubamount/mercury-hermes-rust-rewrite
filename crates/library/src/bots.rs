@@ -411,9 +411,32 @@ impl Library {
 
     fn open_roster_chat(&self, owner: &str, title: &str, audience: RosterAudience, allow_create: bool, local: bool) -> Result<SessionSummary> {
         self.with_catalog(true, |catalog| {
-            if let Some(record) = catalog.sessions.iter_mut().find(|record| record.bot.as_deref() == Some(owner)) {
+            // An interrupted group delete releases its chat from the catalog but leaves the group
+            // listed and the chat's roster audience recorded. Adopt that chat again rather than
+            // starting an empty one and orphaning the history.
+            let group_chat = matches!(audience, RosterAudience::Group { .. });
+            let position = catalog
+                .sessions
+                .iter()
+                .position(|record| record.bot.as_deref() == Some(owner))
+                .or_else(|| {
+                    group_chat.then(|| {
+                        catalog.sessions.iter().position(|record| {
+                            record.bot.is_none()
+                                && record.archived
+                                && record.roster_audience.as_ref() == Some(&audience)
+                        })
+                    })?
+                });
+            let found = position.map(|index| &mut catalog.sessions[index]);
+            if let Some(record) = found {
                 ensure!(record.roster_audience.as_ref().is_none_or(|stored| stored == &audience), "The roster registration changed");
                 record.roster_audience.get_or_insert(audience);
+                if record.bot.is_none() {
+                    // Re-adopt a released group chat and show it as the group's own again.
+                    record.bot = Some(owner.to_owned());
+                    record.member_readable = None;
+                }
                 if local && !owner.starts_with("group:") {
                     record.archived = false;
                 }
@@ -775,6 +798,27 @@ mod group_tests {
         });
         assert_eq!(library.groups().unwrap().len(), 8, "no group was lost");
     }
+    #[test]
+    fn an_interrupted_group_delete_keeps_the_same_chat() {
+        // delete_group releases the group's chats from the catalog before it saves groups.json. Stopped
+        // in between, the group is still listed with no chat, and reopening it must find the released
+        // chat again instead of starting an empty one and orphaning the history.
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let a = library.create_bot("Ada", "", "", "").unwrap();
+        let b = library.create_bot("Bo", "", "", "").unwrap();
+        let group = library.create_group("Team", &[a.name.clone(), b.name.clone()]).unwrap();
+        let chat = library.group_chat(&group.id).unwrap();
+        // The state the interrupted delete leaves: still listed, chat released.
+        let mut catalog: serde_json::Value = crate::tests::catalog_as_file(dir.path());
+        for session in catalog["sessions"].as_array_mut().unwrap() { session.as_object_mut().unwrap().remove("bot"); session["archived"] = serde_json::json!(true); }
+        fs::write(dir.path().join("library.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let reopened = Library::open(dir.path()).unwrap();
+        let again = reopened.group_chat(&group.id).unwrap();
+        assert_eq!(again.id, chat.id, "the released chat is adopted, not replaced");
+        assert_eq!(reopened.session(&chat.id).unwrap().bot.as_deref(), Some(format!("group:{}", group.id).as_str()), "the chat is owned by its group again");
+    }
+
     #[test]
     fn group_needs_two_bots_and_owns_one_hidden_chat() {
         let dir = tempfile::tempdir().unwrap();
