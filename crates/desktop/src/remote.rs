@@ -599,6 +599,25 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_completed_turn_is_complete_even_when_its_text_looks_like_an_error() {
+        // Upstream's fix(desktop) 6ecadd70e4: a model that answers "HTTP 200 OK" after checking a
+        // site got a failure card because the desktop guessed from the final text. The decision is
+        // the frame's status, and only the status.
+        for text in ["HTTP 200 OK", "HTTP 500 was returned by the page", "API call failed after 3 retries:", "Provider error: none", "Gateway error: none"] {
+            let complete = json!({"status":"complete","text":text});
+            assert_eq!(terminal_status(&complete), Some(Status::Complete), "{text}");
+        }
+        // A failed turn is failed from its status and carries the gateway's own reason.
+        let failed = json!({"status":"error","text":"HTTP 200 OK","error":"quota exhausted"});
+        assert_eq!(terminal_status(&failed), Some(Status::Failed("quota exhausted".into())));
+        // An interrupted turn is not a failure either.
+        assert_eq!(terminal_status(&json!({"status":"interrupted"})), Some(Status::Interrupted));
+        // A status-less frame is not guessed from its text: the caller decides what to do.
+        assert_eq!(terminal_status(&json!({"text":"Provider error: x"})), None);
+    }
+
+
     #[tokio::test]
     async fn two_gateway_connections_remain_independent() {
         use axum::{Router, Json, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, http::HeaderMap, routing::{get, post}};
