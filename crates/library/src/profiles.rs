@@ -159,24 +159,13 @@ impl Library {
             // then takes the chosen name.
             let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
             let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?.into_temp_path();
-            // The live database and its companions sit at the profile's top level only: they are
-            // left out by naming everything else, so a user's file with a similar name anywhere in
-            // the profile is still exported. tar's exclusion patterns match at every depth. Only the
-            // live database and its SQLite and setup companions are skipped, because the VACUUM INTO
-            // snapshot (`EXPORTED_DATABASE`) is the database inside the archive; import renames it.
-            // A prefix test would also drop a user's own `mercury.db.<anything>` file.
-            let database = hermes_engine::db::FILE.to_owned();
-            let companions = [
-                database.clone(),
-                format!("{database}-wal"),
-                format!("{database}-shm"),
-                format!("{database}-journal"),
-                format!("{database}.setup"),
-            ];
+            // The snapshot replaces only the top-level SQLite files. A tar exclusion pattern
+            // would also drop user files with those names inside workspace folders.
             let mut members = Vec::new();
             for entry in fs::read_dir(&profile)? {
                 let entry = entry?.file_name();
-                if !companions.iter().any(|companion| Path::new(&entry) == Path::new(companion)) {
+                let suffix = entry.to_str().and_then(|name| name.strip_prefix(hermes_engine::db::FILE));
+                if !matches!(suffix, Some("" | "-wal" | "-shm" | "-journal" | ".setup")) {
                     members.push(Path::new(name).join(entry));
                 }
             }
@@ -541,10 +530,11 @@ mod tests {
         let workspace = chat.directory.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("mercury.db.notes"), "important").unwrap();
-        // A top-level user file whose name merely starts with the database's must survive too.
+        fs::write(named.path.join("mercury.db-wal.notes"), "not a journal").unwrap();
         fs::write(named.path.join("mercury.db.notes"), "top-level notes").unwrap();
         fs::write(named.path.join("a link to notes.txt"), "notes").unwrap();
         let archive = dir.path().join("work.tar.gz");
+        let _open_database = hermes_engine::db::open(&named.path).unwrap();
         source.export_profile("work", &archive).unwrap();
         let target = Library::open(dir.path().join("target")).unwrap();
         target.import_profile(&archive).unwrap();
@@ -552,8 +542,17 @@ mod tests {
         let restored = Library::open(&home).unwrap().session(&chat.id).unwrap().directory.join("workspace");
         assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important", "a nested file with the database's name");
         assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
-        assert_eq!(fs::read_to_string(home.join("mercury.db.notes")).unwrap(), "top-level notes", "a top-level user file whose name starts with the database name");
-        assert!(home.join(hermes_engine::db::FILE).exists(), "the snapshot became the restored database");
+        assert_eq!(fs::read_to_string(home.join("mercury.db.notes")).expect("restored top-level mercury.db.notes"), "top-level notes");
+        assert_eq!(fs::read_to_string(home.join("mercury.db-wal.notes")).unwrap(), "not a journal");
+        let listing = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(listing.status.success());
+        let entries = std::str::from_utf8(&listing.stdout).unwrap();
+        let snapshot = format!("work/{EXPORTED_DATABASE}");
+        assert!(entries.lines().any(|name| name == snapshot));
+        for live_file in ["mercury.db", "mercury.db-shm", "mercury.db-wal", "mercury.db-journal", "mercury.db.setup"] {
+            let member = format!("work/{live_file}");
+            assert!(!entries.lines().any(|name| name == member), "archive includes {member}");
+        }
         let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(journal, "wal");
     }
