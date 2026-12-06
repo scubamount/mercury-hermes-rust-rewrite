@@ -571,29 +571,6 @@ fn sidebar_order_follows_last_message_and_hides_empty_chats() {
 }
 
 #[test]
-fn a_turn_saved_before_its_activity_survives_a_crash() {
-    // A native chat whose first turn was committed but whose catalog record has no last_active:
-    // the shape a crash between the two writes leaves. `activity_migrated` is already true, as in
-    // any catalog created by this version, so only the per-open reconciliation can rescue it.
-    let temporary = tempfile::tempdir().unwrap();
-    let library = Library::open(temporary.path()).unwrap();
-    let crashed = library.create_session(None, None).unwrap();
-    send_turn(&library, &crashed, "logged before the crash");
-    let mut catalog: serde_json::Value = catalog_as_file(temporary.path());
-    assert_eq!(catalog["activity_migrated"], json!(true), "a new catalog is already migrated");
-    for session in catalog["sessions"].as_array_mut().unwrap() {
-        session.as_object_mut().unwrap().remove("last_active");
-    }
-    // catalog_as_file emptied the documents table, so the legacy library.json path reloads it.
-    fs::write(temporary.path().join("library.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
-
-    let reopened = Library::open(temporary.path()).unwrap();
-    let visible = reopened.list_sessions(&SessionQuery { hide_empty: true, ..Default::default() }).unwrap();
-    assert_eq!(visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [crashed.id.as_str()], "the saved chat is not hidden as an empty draft");
-    assert!(reopened.session(&crashed.id).unwrap().last_active.is_some(), "its activity was reconciled on open");
-}
-
-#[test]
 fn existing_catalog_backfills_activity_once() {
     let temporary = tempfile::tempdir().unwrap();
     let library = Library::open(temporary.path()).unwrap();
@@ -683,6 +660,8 @@ fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
     assert_ne!(library.create_session(None, None).unwrap().id, chat.id, "a chat with a turn is not a new one");
     let reopened = Library::open(temporary.path()).unwrap();
     assert!(reopened.session(&chat.id).unwrap().last_active.is_some());
+    let visible = reopened.list_sessions(&SessionQuery { hide_empty: true, ..Default::default() }).unwrap();
+    assert!(matches!(visible.as_slice(), [only] if only.id == chat.id), "the sidebar lists the saved chat, not the empty draft");
     assert_ne!(reopened.create_session(None, None).unwrap().id, chat.id);
 }
 
