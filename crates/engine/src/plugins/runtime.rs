@@ -40,6 +40,8 @@ pub struct PluginStatus {
     pub title: String,
     pub commands: Vec<PluginCommand>,
     pub provider: Option<String>,
+    /// Hermes lifecycle hooks this plugin owns; empty when it registers none.
+    pub hooks: Vec<String>,
     pub issue: Option<String>,
     pub unsupported: Vec<String>,
     pub handle: Option<PythonPlugin>,
@@ -50,6 +52,9 @@ struct Registration {
     #[serde(default)]
     commands: Vec<PluginCommand>,
     provider: Option<String>,
+    /// Hermes lifecycle hooks this plugin owns (`pre_tool_call`, `transform_tool_result`, ...).
+    #[serde(default)]
+    hooks: Vec<String>,
     #[serde(default)]
     unsupported: Vec<String>,
 }
@@ -360,6 +365,7 @@ impl PluginRuntime {
                 title: installed.title,
                 commands: vec![],
                 provider: None,
+                hooks: vec![],
                 issue: candidate.policy_issue.or_else(|| (!installed.enabled).then(|| "Plugin is disabled".into())),
                 unsupported: vec![],
                 handle: None,
@@ -376,6 +382,7 @@ impl PluginRuntime {
                     Ok(registration) => {
                         status.commands = registration.commands;
                         status.provider = registration.provider;
+                        status.hooks = registration.hooks;
                         status.unsupported = registration.unsupported;
                         status.handle = Some(PythonPlugin(slot, None));
                     }
@@ -666,6 +673,21 @@ mod tests {
             test_start_gate: None,
             test_unload_gate: None,
         })
+    }
+
+    #[test]
+    fn describe_keeps_the_hooks_a_plugin_owns() {
+        // E-01: hook ownership is typed rather than silently dropped. A plugin that registers hooks
+        // reports them, and one that registers none reports an empty list, so "no hooks" and "hooks
+        // the host forgot" cannot look the same.
+        let registration: Registration = serde_json::from_value(json!({
+            "commands": [], "provider": null,
+            "hooks": ["pre_tool_call", "transform_tool_result"],
+            "unsupported": [],
+        })).unwrap();
+        assert_eq!(registration.hooks, ["pre_tool_call", "transform_tool_result"]);
+        let plain: Registration = serde_json::from_value(json!({"commands": [], "provider": null, "unsupported": []})).unwrap();
+        assert!(plain.hooks.is_empty(), "an older host that sends no hooks reads as none");
     }
 
     #[tokio::test]

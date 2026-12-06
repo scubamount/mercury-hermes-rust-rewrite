@@ -1344,6 +1344,14 @@ def register(ctx):
         assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#)).await, None);
         assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
         live[0].close().await;
+
+        // E-01: the plugin's hook ownership is visible, not only callable. `inventory` is what the
+        // plugin list shows an operator, so the hooks the live host just ran must appear there.
+        let runtime = PluginRuntime::for_profile(root.path().into(), "test".into(), None);
+        let status = runtime.inventory().await.into_iter().next().expect("the plugin is listed");
+        assert_eq!(status.hooks, ["pre_tool_call", "transform_tool_result"], "the plugin reports the hooks it owns");
+        assert!(status.commands.is_empty(), "it registers no commands");
+        runtime.unload().await;
     }
 
     #[cfg(windows)]
