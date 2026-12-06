@@ -225,7 +225,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Soul(edit) => state.soul.perform(edit),
         Action::SaveSoul => if let Some(name) = &state.selected {
             let text = state.soul.text();
-            match library.set_profile_soul(name, &text) { Ok(()) => { state.soul_saved = text; state.notice = Some("SOUL.md saved. It applies from the next message.".into()); } Err(e) => state.error = Some(format!("{e:#}")) }
+            match library.set_profile_soul(name, &text) {
+                Ok(()) => {
+                    state.soul_saved = text;
+                    state.error = None;
+                    state.notice = Some("SOUL.md saved. It applies from the next message.".into());
+                }
+                Err(e) => {
+                    state.notice = None;
+                    state.error = Some(format!("{e:#}"));
+                }
+            }
         },
         Action::Export => if let Some(name) = state.selected.clone() {
             match super::picker::choose("Choose a folder for the profile archive", true) {
@@ -459,13 +469,21 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
             button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
             button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
     }
-    if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
-    else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
-    page(scrollable(body).height(Fill).into())
+    page(scrollable(body.extend(portal_feedback(state, dark))).height(Fill).into())
+}
+
+fn portal_feedback(state: &State, dark: bool) -> Option<Element<'_, Message>> {
+    use super::portal_shell::roles;
+    let message = if let Some(error) = state.error.as_deref() {
+        text(error).color(roles::danger(dark))
+    } else {
+        text(state.notice.as_deref()?).color(roles::ink(dark, 0.55))
+    };
+    Some(message.size(13).into())
 }
 
 /// SOUL.md, with Save while it has unsaved changes.
-fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
+fn soul_editor(state: &State, dark: bool) -> iced::widget::Column<'_, Message> {
     use super::portal_shell::roles;
     let act = Message::Profile;
     let dirty = state.soul.text() != state.soul_saved;
@@ -479,7 +497,7 @@ fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
         text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(240).size(14).padding(14)
             .style(move |theme, status| { let mut style = text_editor::default(theme, status); style.background = roles::ink(dark, 0.03).into();
                 style.border = iced::Border { radius: 9.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style }),
-    ].spacing(12).into()
+    ].spacing(12)
 }
 
 /// A Settings section: its title and line, then its page. For another agent, every config page
@@ -517,11 +535,12 @@ fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, th
                     button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
                     button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
             }
-            if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
-            else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
-            scrollable(body).height(Fill).into()
+            scrollable(body.extend(portal_feedback(state, dark))).height(Fill).into()
         }
-        Section::Instructions => scrollable(soul_editor(&app.profiles, dark)).height(Fill).into(),
+        Section::Instructions => {
+            let state = &app.profiles;
+            scrollable(soul_editor(state, dark).extend(portal_feedback(state, dark))).height(Fill).into()
+        }
         Section::Model | Section::Voice | Section::Providers if !this_window => {
             let note = text(format!("Saved to {}'s own settings; it uses them from its next chat.", profile.name)).size(12).color(roles::ink(dark, 0.5));
             let prefs = app.profiles.owner.as_ref().filter(|owner| owner.name == profile.name).and_then(|owner| owner.prefs.as_ref());
