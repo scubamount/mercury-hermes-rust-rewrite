@@ -544,6 +544,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_rename_leaves_the_memory_projection_where_it_was() {
+        // rename_profile binds the projection to the destination before the move and restores the
+        // previous owner if the move fails. Exercise exactly that pair, because a pre-existing
+        // destination is rejected before the rebind and so never reaches it.
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let named = library.create_profile("work").unwrap();
+        let db = rusqlite::Connection::open(named.path.join("state.db")).unwrap();
+        db.execute_batch(&format!("PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL);")).unwrap();
+        let original = fs::canonicalize(&named.path).unwrap().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projection_owner VALUES (?1)", [&original]).unwrap();
+        drop(db);
+        let owner = || rusqlite::Connection::open(named.path.join("state.db")).unwrap()
+            .query_row("SELECT home FROM projection_owner", [], |row| row.get::<_, String>(0)).unwrap();
+        let destination = library.profile_path("office").unwrap();
+        let previous = rebind_projection(&named.path, &destination).unwrap().expect("the owned projection is rebound");
+        assert_ne!(owner(), original, "the rebind points at the destination");
+        // The undo rename_profile runs when the move fails.
+        set_projection_owner(&named.path, &previous).unwrap();
+        assert_eq!(owner(), original, "the failed move leaves the projection naming its own folder");
+    }
+
+    #[test]
     fn a_moved_profile_keeps_its_python_memory_projection() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
