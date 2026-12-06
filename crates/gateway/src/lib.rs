@@ -2421,7 +2421,7 @@ impl Shared {
                     }
                 }
             };
-            let messages = transcript(&summary.id, &history, None);
+            let message_count = message_count(&history);
             let model = settings
                 .model
                 .unwrap_or_else(|| self.provider().model.clone());
@@ -2438,10 +2438,10 @@ impl Shared {
             });
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
-                    "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
+                    "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -3634,6 +3634,11 @@ fn read_history(dir: &Path) -> Result<History> {
 }
 fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
+// The transcript emits one prompt row per turn and one row per entry.
+fn message_count(history: &History) -> usize {
+    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
 }
 
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
