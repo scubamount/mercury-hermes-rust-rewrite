@@ -356,6 +356,25 @@ mod tests {
         changed["path"] = json!(home.join("install_id"));
         assert!(resolve_staged(home, &changed).is_err());
         assert_eq!(safe_filename(r"..\..\ю.txt"), "attachment.txt");
+        // A client picks the multipart filename, so its output must be exactly one path component:
+        // it is joined under uploads/ by `publish` and `scoped_upload_path` without a second check.
+        // This pins the contract, not one line: `clean` already turns `/` and `\\` into `-` and
+        // `file_stem` drops the parent segments, so removing the `rsplit` or the `.`/`-` trim on its
+        // own leaves every shape below still safe (checked both ways).
+        for hostile in [
+            "../../etc/passwd", "..\\..\\windows\\system32", "/absolute/path.txt",
+            "..", ".", "", "a/b/c.txt", "trailing/", "..%2f..%2fx", "a\u{0}b.txt",
+            "verylongname".to_owned().repeat(40).as_str(), ".hidden", "---", "x.",
+        ] {
+            let safe = safe_filename(hostile);
+            assert!(!safe.is_empty(), "{hostile:?} produced nothing");
+            assert!(!safe.contains('/') && !safe.contains('\\'), "{hostile:?} keeps a separator: {safe:?}");
+            assert!(!safe.contains(".."), "{hostile:?} keeps a parent: {safe:?}");
+            assert!(!safe.starts_with('.'), "{hostile:?} is hidden: {safe:?}");
+            let path = std::path::Path::new(&safe);
+            assert_eq!(path.parent().and_then(|p| p.to_str()), Some(""), "{hostile:?} is not one component: {safe:?}");
+            assert!(safe.len() <= 120 + 33, "{hostile:?} is too long: {}", safe.len());
+        }
     }
 
     #[tokio::test]
