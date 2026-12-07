@@ -1,5 +1,6 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod recovery;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
@@ -1293,48 +1294,6 @@ impl Shared {
                 }
             }
         }));
-    }
-
-    pub(super) async fn recover_queued(self: &Arc<Self>) -> Result<()> {
-        for summary in self.library.authority_sessions()? {
-            // A chat that cannot be read keeps its queue until it is repaired; the others still run.
-            if let Err(error) = self.recover_session_queue(&summary).await {
-                self.readiness.record_degradation(
-                    "storage",
-                    "session_recovery_failed",
-                    "Review the saved sessions that could not be recovered.",
-                );
-                eprintln!("Skipped the queue of conversation {}: {error:#}", summary.id);
-            }
-        }
-        Ok(())
-    }
-
-    async fn recover_session_queue(self: &Arc<Self>, summary: &hermes_library::SessionSummary) -> Result<()> {
-        let settings = Settings::read(&summary.directory)?;
-        if settings.channel_route.is_some() || settings.is_telegram_session() {
-            return Ok(());
-        }
-        // Only acquire the session lock for work owned by this gateway.
-        let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
-        let Some(authority) = authority.map(serde_json::from_value::<Authority>).transpose()? else {
-            return Ok(());
-        };
-        let Some(head) = authority.receipts.iter().find(|r| r.status != "terminal") else {
-            return Ok(());
-        };
-        let unavailable_hosted_room = authority.route.check_hosted_execution(self.hosted_rooms).is_err();
-        if head.status != "queued" && !unavailable_hosted_room {
-            return Ok(());
-        }
-        if !unavailable_hosted_room {
-            ensure!(authority.route.matches_receipt(head), "Queued admission belongs to an obsolete session route");
-        }
-        let session = self
-            .session(&summary.id)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
-        self.start_next(session)
     }
 
     pub(super) async fn resume_parked(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {

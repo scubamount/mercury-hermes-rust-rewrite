@@ -23,6 +23,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPERVISOR: &str = "none";
 
 pub(super) struct ProfileLock(File);
@@ -292,7 +293,7 @@ impl OwnerConnection {
         loop {
             // A draining owner can close a control connection without answering it (on Unix
             // the listener's backlog is dropped), which means it is not gone yet.
-            match discover(Path::new(&self.profile)).await {
+            match discover_until(Path::new(&self.profile), deadline.min(Instant::now() + CONTROL_TIMEOUT)).await {
                 Ok(Some(owner)) if owner.instance != self.instance => return Ok(()),
                 Ok(None) if try_profile_lock(Path::new(&self.profile))?.is_some() => return Ok(()),
                 Err(e) if Instant::now() >= deadline => return Err(refused.unwrap_or(e).context("Gateway is still shutting down")),
@@ -319,38 +320,39 @@ pub fn profile_id(root: &Path) -> Result<String> {
 }
 
 async fn query(home: &Path, verb: &str, params: Value) -> Result<Option<Value>> {
-    timeout(CONTROL_TIMEOUT, async {
-        let mut stream = match transport::connect(home).await {
-            Ok(stream) => stream,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e).context("Could not connect to the profile control endpoint"),
-        };
-        send_line(
-            &mut stream,
-            &json!({"protocol":1,"id":1,"verb":verb,"params":params}),
-        )
-        .await?;
-        let reply = read_line(stream, 512 * 1024).await?;
-        ensure!(
-            reply["protocol"] == 1 && reply["id"] == 1,
-            "Invalid local control response"
-        );
-        ensure!(
-            reply["ok"] == true,
-            "Gateway control refused {verb}: {}",
-            reply["error"].as_str().unwrap_or("invalid response")
-        );
-        Ok(Some(reply["result"].clone()))
-    })
-    .await
-    .context("Local gateway control deadline exceeded")?
+    timeout(CONTROL_TIMEOUT, exchange(home, verb, params))
+        .await.context("Local gateway control deadline exceeded")?
+}
+
+async fn exchange(home: &Path, verb: &str, params: Value) -> Result<Option<Value>> {
+    let mut stream = match transport::connect(home).await {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).context("Could not connect to the profile control endpoint"),
+    };
+    send_line(
+        &mut stream,
+        &json!({"protocol":1,"id":1,"verb":verb,"params":params}),
+    )
+    .await?;
+    let reply = read_line(stream, 512 * 1024).await?;
+    ensure!(
+        reply["protocol"] == 1 && reply["id"] == 1,
+        "Invalid local control response"
+    );
+    ensure!(
+        reply["ok"] == true,
+        "Gateway control refused {verb}: {}",
+        reply["error"].as_str().unwrap_or("invalid response")
+    );
+    Ok(Some(reply["result"].clone()))
 }
 
 async fn send_line(stream: &mut (impl AsyncWrite + Unpin), v: &Value) -> Result<()> {
@@ -384,7 +386,7 @@ fn same_profile(left: &str, right: &str) -> bool {
 }
 
 async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<OwnerConnection>> {
-    let Some(reply) = query(home, "resolve-profile", json!({"home":selected})).await? else {
+    let Some(reply) = exchange(home, "resolve-profile", json!({"home":selected})).await? else {
         return Ok(None);
     };
     // A stand-alone owner at the parent home can coexist with a named profile.
@@ -446,18 +448,26 @@ async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<Own
 }
 
 pub async fn discover(root: &Path) -> Result<Option<OwnerConnection>> {
-    let id = profile_id(root)?;
-    if let Some(owner) = resolve(root, &id, false).await? {
-        return Ok(Some(owner));
-    }
-    if let Some(parent) = root
-        .parent()
-        .filter(|p| p.file_name().is_some_and(|s| s == "profiles"))
-        .and_then(Path::parent)
-    {
-        return resolve(parent, &id, true).await;
-    }
-    Ok(None)
+    discover_until(root, Instant::now() + STARTUP_TIMEOUT).await
+}
+
+async fn discover_until(root: &Path, deadline: Instant) -> Result<Option<OwnerConnection>> {
+    // A starting owner binds before recovery and serves the first lookup once ready.
+    // The direct profile and its possible parent share one startup budget.
+    tokio::time::timeout_at(deadline, async {
+        let id = profile_id(root)?;
+        if let Some(owner) = resolve(root, &id, false).await? {
+            return Ok(Some(owner));
+        }
+        if let Some(parent) = root
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|s| s == "profiles"))
+            .and_then(Path::parent)
+        {
+            return resolve(parent, &id, true).await;
+        }
+        Ok(None)
+    }).await.context("Local gateway discovery deadline exceeded")?
 }
 
 pub async fn ensure_local(root: &Path, provider: &Config) -> Result<OwnerConnection> {
@@ -538,9 +548,9 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
     let mut child = command
         .spawn()
         .context("Could not launch the profile gateway")?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        if let Some(owner) = discover(root).await? {
+        if let Some(owner) = discover_until(root, deadline).await? {
             // Reap the owner when it later exits, including on Unix.
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -782,6 +792,29 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
 mod tests {
     use super::*;
     use crate::{Gateway, GatewayConfig, client::ClientOptions};
+
+    #[tokio::test]
+    async fn discovery_waits_on_one_bound_socket_while_the_owner_starts() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let profile = profile_id(root).unwrap();
+        let mut listener = transport::Listener::bind(root).unwrap();
+        let responder = async {
+            let mut stream = listener.accept().await.unwrap();
+            let request = read_line(&mut stream, 4096).await.unwrap();
+            assert_eq!(request["verb"], "resolve-profile");
+            sleep(CONTROL_TIMEOUT + Duration::from_millis(100)).await;
+            send_line(&mut stream, &json!({"protocol":1,"id":request["id"],"ok":true,
+                "result":{"resolve_protocol":1,"attachable":true,"endpoint":{
+                    "profile_id":profile,"runtime_protocol":1,"ws_protocol":crate::PROTOCOL,
+                    "ticket_protocol_prefix":crate::TICKET_PREFIX,"api_origin":"http://127.0.0.1:12345",
+                    "instance_id":"starting-owner","authority_epoch":1
+                }}
+            })).await.unwrap();
+        };
+        let (owner, _) = tokio::join!(discover(root), responder);
+        assert_eq!(owner.unwrap().unwrap().instance_id(), "starting-owner");
+    }
 
     #[tokio::test]
     async fn a_closed_control_endpoint_waits_for_profile_unlock() {

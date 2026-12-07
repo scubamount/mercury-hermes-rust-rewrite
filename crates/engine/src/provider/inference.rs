@@ -1,5 +1,5 @@
 use super::{ModelResponse, Protocol, Provider, ProviderFailure, RequestFormat, Url, Value,
-    anthropic_body, json, provider_error, responses_body, retry_after, transient};
+    anthropic_body, json, provider_error, responses_body_aliased, retry_after, transient};
 use anyhow::{Context, Result, ensure};
 use reqwest::Response;
 use std::time::Duration;
@@ -76,7 +76,7 @@ impl Provider {
                     .collect::<String>()
             }
             Protocol::Responses => {
-                let mut body = responses_body(model, messages, &[]);
+                let mut body = responses_body_aliased(model, messages, &[], self.aliases_reserved_tools());
                 self.apply_generation_options(&mut body)?;
                 body["text"] = json!({"format":{"type":"json_schema", "name":name,
                     "strict":true, "schema":schema}});
@@ -133,7 +133,7 @@ impl Provider {
                 body
             }
             Protocol::Responses => {
-                let mut body = responses_body(model, messages, &[local]);
+                let mut body = responses_body_aliased(model, messages, &[local], self.aliases_reserved_tools());
                 body["parallel_tool_calls"] = json!(false);
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 body["text"] = json!({"format":{"type":"json_schema","name":name,"strict":true,"schema":schema}});

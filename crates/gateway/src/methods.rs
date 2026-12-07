@@ -1,5 +1,5 @@
 //! Profile-level methods of the published gateway contract, over the native library.
-//! Reading needs a native session; changing the profile needs its private local client.
+//! Most reads need a native session. Changes need the private local client.
 use super::*;
 use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
@@ -26,6 +26,7 @@ pub(super) const METHODS: &[&str] = &[
     "llm.oneshot",
     "mcp.servers.list",
     "model.options",
+    "onboarding.state",
     "plugins.list",
     "profiles.create",
     "profiles.describe",
@@ -298,7 +299,9 @@ impl Shared {
         if !METHODS.contains(&method) {
             return Err(unknown());
         }
-        if !peer.canonical {
+        // Stock Desktop probes readiness on its legacy connection before opening a chat.
+        let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
+        if !peer.canonical && !startup_read {
             return Err(RpcError::unsupported("A native session is required"));
         }
         let changes = method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list");
@@ -622,6 +625,7 @@ impl Shared {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
+            "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
@@ -650,7 +654,8 @@ impl Shared {
                 }
                 let _foreground = self.skill_foreground();
                 let selection = self.profile_model();
-                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group);
+                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+                    .with_native(self.provider_route());
                 let (text, route) = hermes_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
                 if peer.member.is_some() {
                     Ok(json!({"text":text}))
@@ -748,9 +753,19 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let provider_group = lock(&session.settings).generation_options.provider_group.clone();
-        let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
-            .await.map_err(RpcError::internal)?;
+        // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
+        // generic Chat Completions fallback with a new identity. Only the route travels:
+        // temperature and output limits stay the summarizer's own.
+        let mut options = hermes_engine::models::GenerationOptions::default();
+        {
+            let settings = lock(&session.settings);
+            options.provider_group.clone_from(&settings.generation_options.provider_group);
+            options.fill_native_route(&settings.generation_options.native_route());
+        }
+        options.session_id = engine.opencode_session_id();
+        let changed = hermes_engine::compress_history_with_options(
+            &mut history, config, self.library.root(), &session.dir, options,
+        ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);
@@ -1095,6 +1110,67 @@ mod tests {
         let error = gateway.shared.dispatch("cron.manage", &json!({"action":"run","name":job.id}), &peer(true)).await.unwrap_err();
         assert!(error.message.contains("shutting down"));
         assert!(gateway.shared.scheduler.runs(&job.id).unwrap().is_empty());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chat_reopens_after_its_profile_folder_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let (before, after) = (dir.path().join("work"), dir.path().join("office"));
+        let gateway = Gateway::start(GatewayConfig::new(&before, config.clone())).await.unwrap();
+        let local = peer(true);
+        let session = gateway.shared.dispatch("session.create", &json!({"title":"Chat"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        // Renaming saves the chat's settings, with its workspace's absolute path.
+        gateway.shared.dispatch("session.title", &json!({"session_id":session,"title":"Renamed"}), &local).await.unwrap();
+        gateway.shared.dispatch("session.close", &json!({"session_id":session}), &local).await.unwrap();
+        gateway.shutdown().await.unwrap();
+        // As a profile rename does.
+        fs::rename(&before, &after).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(&after, config)).await.unwrap();
+        gateway.shared.dispatch("session.resume", &json!({"session_id":session}), &local).await.unwrap();
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_keeps_an_existing_workspace_with_a_matching_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+        let root = dir.path().join("profile");
+        let gateway = Gateway::start(GatewayConfig::new(&root, config.clone())).await.unwrap();
+        let peer = peer(true);
+        let created = gateway.shared.dispatch("session.create", &json!({}), &peer).await.unwrap();
+        let id = created["session_id"].as_str().unwrap();
+        gateway.shared.dispatch("session.close", &json!({"session_id":id}), &peer).await.unwrap();
+        gateway.shutdown().await.unwrap();
+
+        let workspace = dir.path().join("custom").join("sessions").join(id).join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let session = Library::open(&root).unwrap().session(id).unwrap();
+        let mut settings = Settings::read(&session.directory).unwrap();
+        settings.cwd = Some(workspace.clone());
+        settings.save(&session.directory).unwrap();
+
+        let reopened = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+        let snapshot = reopened.shared.dispatch("session.resume", &json!({"session_id":id}), &peer).await.unwrap();
+        assert_eq!(Path::new(snapshot["info"]["cwd"].as_str().unwrap()), workspace);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_chat_list_says_which_chats_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await.unwrap();
+        let pinned = call("session.create", json!({"title":"Pinned"})).await["session_id"].as_str().unwrap().to_owned();
+        call("session.create", json!({"title":"Loose"})).await;
+        call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
+        let rows = call("session.list", json!({"scope":"stored"})).await;
+        let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
+        assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
         gateway.shutdown().await.unwrap();
     }
 

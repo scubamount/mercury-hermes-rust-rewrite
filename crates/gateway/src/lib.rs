@@ -61,7 +61,7 @@ mod telegram_host;
 use hermes_engine::{
     Attachment, ConversationWriter,
     memory_capture::{CaptureBinding, PendingMemoryCapture},
-    models::GenerationOptions,
+    models::{GenerationOptions, NativeRoute},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -158,6 +158,7 @@ pub const METHODS: &[&str] = &[
     "memory.provider.set",
     "provider.get",
     "provider.set",
+    "provider.usage",
     "process.list",
     "process.kill",
     "process.stop",
@@ -459,7 +460,8 @@ impl Gateway {
         } else {
             provider::Source::Environment
         };
-        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
+        let (provider_config, provider_route) =
+            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
@@ -502,6 +504,7 @@ impl Gateway {
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
+            route: provider_route,
             source: provider_source,
         }));
         let shared = Arc::new(Shared {
@@ -1226,6 +1229,13 @@ impl Shared {
             RpcError::internal(error)
         })?;
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        // A chat's own workspace moves with its profile folder (a profile rename moves the whole
+        // folder), so a saved absolute path to it is rebased onto where the chat is now.
+        if settings.cwd.as_ref().is_some_and(|cwd| {
+            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
+        }) {
+            settings.cwd = Some(dir.join("workspace"));
+        }
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
             Some(selection) => selection.load(self.library.root(), &self.provider())
@@ -1238,6 +1248,18 @@ impl Shared {
                 route.config
             }
         };
+        // A Go session that carries no explicit selection (an older or non-desktop remote
+        // client) takes the complete route saved with the active endpoint: protocol, catalog
+        // base URL, reasoning field and reasoning efforts. A desktop-owned selection keeps its
+        // protocol and only gains metadata it did not save.
+        if config.kind.is_opencode_go() {
+            let route = self.provider_route();
+            if settings.generation_options.api_protocol.is_none() {
+                settings.generation_options.set_native_route(&route);
+            } else {
+                settings.generation_options.fill_native_route(&route);
+            }
+        }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
         let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
@@ -1433,7 +1455,7 @@ impl Shared {
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider,"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
@@ -1718,6 +1740,7 @@ impl Shared {
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
             "provider.get" => Ok(provider::get(self)),
+            "provider.usage" => provider::usage(self).await,
             "provider.set" => {
                 if !peer.provider_admin {
                     return Err(RpcError::new(
@@ -2441,7 +2464,7 @@ impl Shared {
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -3513,6 +3536,8 @@ impl Shared {
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
                 }
+                // Legacy Desktop refreshes pending approval cards on session.info.
+                self.emit(session, "session.info", self.info(session));
                 let shared = self.clone();
                 let session = session.clone();
                 let cancel = cancel.clone();
@@ -3743,11 +3768,19 @@ impl Shared {
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
     }
-    fn replace_provider(&self, config: Config) -> Config {
+    #[cfg(test)]
+    fn provider_protocol(&self) -> Option<String> {
+        lock(&self.provider).route.protocol.clone()
+    }
+    fn provider_route(&self) -> NativeRoute {
+        lock(&self.provider).route.clone()
+    }
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
         let mut state = lock(&self.provider);
         let old = std::mem::replace(&mut state.config, config);
+        let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        old
+        (old, old_route)
     }
 }
 
@@ -3781,9 +3814,25 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(shared.address, &headers, remote) {
-        Ok(audience) => audience,
-        Err(status) => return status.into_response(),
+    let (audience, desktop_access) = match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(audience) => (audience, None),
+        Err(status) => {
+            // Stock Desktop's file-origin socket uses a single query token and the legacy protocol.
+            let access = if query.ticket.is_none()
+                && query.native_dial.is_none()
+                && !headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+                && auth::credential_count(&headers) == 0
+                && let Some(token) = query.token.as_deref()
+            {
+                shared.auth.authorize_stock_desktop_socket(&headers, remote, token)
+            } else {
+                None
+            };
+            let Some(access) = access else {
+                return status.into_response();
+            };
+            (access.audience, Some(access))
+        }
     };
     if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3821,7 +3870,9 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ticket = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+    let ticket = if let Some(access) = desktop_access {
+        Some(auth::Ticket::from_access(access, &shared.profile_id))
+    } else if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
         let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };

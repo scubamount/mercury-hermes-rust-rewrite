@@ -587,7 +587,7 @@ impl Drop for Process {
 }
 
 #[tokio::test]
-async fn provisioned_stock_token_authenticates_rest_and_requires_a_remote_ticket() {
+async fn published_deployment_token_authenticates_stock_desktop_and_tickets() {
     let home = TempDir::new().unwrap();
     let root = home.path();
     fs::write(root.join("token.fixture"), format!("\u{feff}{TOKEN}\n")).unwrap();
@@ -651,6 +651,45 @@ async fn provisioned_stock_token_authenticates_rest_and_requires_a_remote_ticket
     let mut direct = format!("{ws}?token={TOKEN}").into_client_request().unwrap();
     direct.headers_mut().insert("host", HOST.parse().unwrap());
     assert_eq!(status(connect_async(direct).await.unwrap_err()), 401);
+
+    let desktop_request = |token: &str| {
+        let mut request = format!("{ws}?token={token}").into_client_request().unwrap();
+        request.headers_mut().insert("host", HOST.parse().unwrap());
+        request.headers_mut().insert("origin", "file://".parse().unwrap());
+        request
+    };
+    let owner_token = local.local_token().await.unwrap();
+    assert_eq!(
+        status(connect_async(desktop_request(&owner_token)).await.unwrap_err()),
+        403
+    );
+    let mut browser = desktop_request(TOKEN);
+    browser.headers_mut().insert("origin", ORIGIN.parse().unwrap());
+    assert_eq!(status(connect_async(browser).await.unwrap_err()), 401);
+    let mut mixed = desktop_request(TOKEN);
+    mixed.headers_mut().insert("x-hermes-session-token", TOKEN.parse().unwrap());
+    assert_eq!(status(connect_async(mixed).await.unwrap_err()), 403);
+    let mut native = desktop_request(TOKEN);
+    native.headers_mut().insert("sec-websocket-protocol", "hermes-gateway-v1".parse().unwrap());
+    assert_eq!(status(connect_async(native).await.unwrap_err()), 403);
+    let rest_from_file = client
+        .get(format!("{base}/api/auth/me"))
+        .header("host", HOST)
+        .header("origin", "file://")
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest_from_file.status(), StatusCode::FORBIDDEN);
+
+    let (mut desktop, _) = connect_async(desktop_request(TOKEN)).await.unwrap();
+    let frame = timeout(Duration::from_secs(5), desktop.next()).await.unwrap().unwrap().unwrap();
+    let ready: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(ready["params"]["type"], "gateway.ready");
+    assert_eq!(ready["params"]["payload"]["session_authority"], false);
+    assert_eq!(ready["params"]["payload"]["actor_id"], "session-token:deployment-token");
+    desktop.close(None).await.unwrap();
+
     let ticket = value(
         client
             .post(format!("{base}/api/auth/ws-ticket"))

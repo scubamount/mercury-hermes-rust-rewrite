@@ -122,7 +122,7 @@ struct Branch {
 }
 
 pub struct Files {
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     workspace: Option<Arc<Workspace>>,
     branches: BTreeMap<PathBuf, Branch>,
     expanded: BTreeSet<PathBuf>,
@@ -364,6 +364,10 @@ impl Files {
                                 ..Branch::default()
                             },
                         );
+                        // A collapsed folder's listing is from before this refresh; drop it so
+                        // expanding the folder lists it again.
+                        let expanded = &self.expanded;
+                        self.branches.retain(|path, _| path.as_os_str().is_empty() || expanded.contains(path));
                         let expanded: Vec<_> = self.expanded.iter().cloned().collect();
                         return Task::batch(
                             expanded.into_iter().map(|path| self.load_directory(path)),
@@ -1276,6 +1280,31 @@ mod tests {
         assert!(files.workspace.is_none());
         assert!(files.branches.is_empty());
         assert!(files.preview_view().is_none());
+    }
+    #[test]
+    fn a_refresh_relists_a_collapsed_folder_when_it_opens_again() {
+        let tree = Tree::new();
+        tree.write("a/old.txt", b"one");
+        let workspace = Arc::new(tree.workspace());
+        let mut files = Files::new();
+        files.root = Some(tree.path.clone());
+        files.workspace = Some(workspace.clone());
+        files.branches.insert(
+            "a".into(),
+            Branch { listing: Some(Arc::new(list(&workspace, Path::new("a"), false).unwrap())), ..Branch::default() },
+        );
+        tree.write("a/new.txt", b"two");
+        let _ = files.update(Action::Refresh);
+        let data = RootData {
+            workspace: workspace.clone(),
+            listing: Arc::new(list(&workspace, Path::new(""), false).unwrap()),
+            decorations: git::tree_decorations(&workspace.root),
+        };
+        let _ = files.update(Action::Ready(files.root_request, Ok(Arc::new(data))));
+        assert!(files.branches.contains_key(Path::new("")), "the fresh root listing stays");
+        let _ = files.update(Action::ToggleDirectory("a".into()));
+        let branch = &files.branches[Path::new("a")];
+        assert!(branch.loading && branch.listing.is_none(), "the folder is listed again, not shown from the old listing");
     }
     #[test]
     fn text_binary_large_and_png_previews_use_real_bounded_reads() {

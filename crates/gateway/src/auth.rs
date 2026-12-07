@@ -236,6 +236,13 @@ struct Published {
     prefix: String,
 }
 
+impl Published {
+    fn matches_host(&self, host: &Authority) -> bool {
+        host.host().eq_ignore_ascii_case(self.host.host())
+            && host.port_u16().unwrap_or(443) == self.host.port_u16().unwrap_or(443)
+    }
+}
+
 #[derive(Clone)]
 struct LoginSession {
     identity: Identity,
@@ -453,10 +460,7 @@ impl Auth {
         headers: &HeaderMap,
         peer: SocketAddr,
     ) -> std::result::Result<Audience, StatusCode> {
-        let host = one_header(headers, header::HOST)
-            .filter(|s| !s.contains('@'))
-            .and_then(|s| s.parse::<Authority>().ok())
-            .ok_or(StatusCode::FORBIDDEN)?;
+        let host = request_host(headers)?;
         let origin = if headers.contains_key(header::ORIGIN) {
             Some(one_header(headers, header::ORIGIN).ok_or(StatusCode::FORBIDDEN)?)
         } else {
@@ -476,8 +480,7 @@ impl Auth {
             return Ok(Audience::Remote);
         }
         if let Some(published) = &self.published
-            && host.host().eq_ignore_ascii_case(published.host.host())
-            && host.port_u16().unwrap_or(443) == published.host.port_u16().unwrap_or(443)
+            && published.matches_host(&host)
         {
             if origin.is_none_or(|origin| origin == published.origin) {
                 return Ok(Audience::Remote);
@@ -501,6 +504,42 @@ impl Auth {
             }
         }
         Err(StatusCode::FORBIDDEN)
+    }
+
+    fn deployment_access(&self, token: &str) -> Option<Access> {
+        let secret = self.deployment_secret()?;
+        if !same_secret(token, secret) {
+            return None;
+        }
+        Some(Access {
+            audience: Audience::Remote,
+            revoked: None,
+            expires: None,
+            identity: Identity {
+                provider: "session-token",
+                user: "deployment-token".into(),
+                label: "Deployment session token".into(),
+                expires_at: unix_seconds() + 86_400,
+                verified: None,
+                member: None,
+            },
+        })
+    }
+
+    pub(super) fn authorize_stock_desktop_socket(
+        &self,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        token: &str,
+    ) -> Option<Access> {
+        let published = self.published.as_ref()?;
+        if (!peer.ip().is_loopback() && !self.allow_remote)
+            || one_header(headers, header::ORIGIN) != Some("file://")
+            || !published.matches_host(&request_host(headers).ok()?)
+        {
+            return None;
+        }
+        self.deployment_access(token)
     }
 
     pub(super) fn authorize(
@@ -538,24 +577,9 @@ impl Auth {
             && let Some(token) = header_token(headers)
         {
             if audience == Audience::Remote
-                && self
-                    .deployment_token
-                    .as_deref()
-                    .is_some_and(|secret| same_secret(token, secret))
+                && let Some(access) = self.deployment_access(token)
             {
-                return Ok(Access {
-                    audience,
-                    revoked: None,
-                    expires: None,
-                    identity: Identity {
-                        provider: "session-token",
-                        user: "deployment-token".into(),
-                        label: "Deployment session token".into(),
-                        expires_at: unix_seconds() + 86_400,
-                        verified: None,
-                        member: None,
-                    },
-                });
+                return Ok(access);
             }
             if headers.contains_key(header::AUTHORIZATION)
                 && let Some(session) = lock(&self.sign_ins).native.get(token)
@@ -697,6 +721,13 @@ impl Auth {
         let value = values.next()?;
         values.next().is_none().then_some(value)
     }
+}
+
+fn request_host(headers: &HeaderMap) -> Result<Authority, StatusCode> {
+    one_header(headers, header::HOST)
+        .filter(|host| !host.contains('@'))
+        .and_then(|host| host.parse().ok())
+        .ok_or(StatusCode::FORBIDDEN)
 }
 
 fn local_host(host: &Authority, address: SocketAddr) -> bool {
@@ -1493,26 +1524,27 @@ impl Tickets {
         member: Option<PolicyActor>,
         principal: Option<Principal>,
     ) -> Option<String> {
+        self.store(Ticket {
+            issued: Instant::now(),
+            audience,
+            local_native,
+            provider_admin,
+            principal,
+            revoked,
+            expires,
+            verified,
+            member,
+        })
+    }
+
+    fn store(&self, ticket: Ticket) -> Option<String> {
         let mut tickets = lock(&self.0);
         tickets.retain(|_, ticket| ticket.valid());
         if tickets.len() >= 256 {
             return None;
         }
         let id = secret();
-        tickets.insert(
-            id.clone(),
-            Ticket {
-                issued: Instant::now(),
-                audience,
-                local_native,
-                provider_admin,
-                principal,
-                revoked,
-                expires,
-                verified,
-                member,
-            },
-        );
+        tickets.insert(id.clone(), ticket);
         Some(id)
     }
 
@@ -1532,20 +1564,7 @@ impl Tickets {
     }
 
     pub(super) fn mint(&self, access: Access, profile: &str) -> Response {
-        let actor = format!("{}:{}", access.identity.provider, access.identity.user);
-        let provider_admin = access.provider_admin();
-        let verified = access.verified_identity().cloned();
-        let member = access.member();
-        match self.issue(
-            access.audience,
-            false,
-            provider_admin,
-            access.revoked,
-            access.expires,
-            verified,
-            member,
-            Some(Principal::full(profile.to_owned(), actor)),
-        ) {
+        match self.store(Ticket::from_access(access, profile)) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
         }
@@ -1553,6 +1572,21 @@ impl Tickets {
 }
 
 impl Ticket {
+    pub(super) fn from_access(access: Access, profile: &str) -> Self {
+        let actor = format!("{}:{}", access.identity.provider, access.identity.user);
+        Self {
+            issued: Instant::now(),
+            audience: access.audience,
+            local_native: false,
+            provider_admin: access.provider_admin(),
+            principal: Some(Principal::full(profile.to_owned(), actor)),
+            revoked: access.revoked,
+            expires: access.expires,
+            verified: access.identity.verified,
+            member: access.identity.member,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.issued.elapsed() < TICKET_TTL
             && self.expires.is_none_or(|until| until > Instant::now())

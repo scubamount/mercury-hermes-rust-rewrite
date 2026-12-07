@@ -117,8 +117,12 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             let hint = if provider.flow == Flow::External { format!("{} · runs `{}` in the terminal", provider.description, provider.cli_command) } else { provider.description.into() };
             col = col.push(provider_row(provider.name, hint, None, (state.login.is_none() && state.starting.is_none()).then_some(Message::Account(press)), app.dark));
         }
-        for (name, hint) in [("Fireworks", "Fast open models with one API key"), ("OpenRouter", "One key, hundreds of models — a solid default")] {
-            col = col.push(provider_row(name, hint.into(), None, Some(Message::SettingsView(settings::View::ApiKeys)), app.dark));
+        for (name, hint, press) in [
+            ("Fireworks", "Fast open models with one API key", Message::SettingsView(settings::View::ApiKeys)),
+            ("OpenRouter", "One key, hundreds of models — a solid default", Message::SettingsView(settings::View::ApiKeys)),
+            ("OpenCode Go", "An OpenCode Go subscription — paste its API key", Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
+        ] {
+            col = col.push(provider_row(name, hint.into(), None, Some(press), app.dark));
         }
     }
     if collapsible {

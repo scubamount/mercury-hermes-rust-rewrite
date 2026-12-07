@@ -30,7 +30,7 @@ test -f "$modules/@whiskeysockets/baileys/package.json" || {
     exit 1
 }
 
-# The pinned bridge runs with an external Node.js installation.
+# The pinned bridge runs with an external Bun installation.
 foreign=$(find "$app/Contents" \
     -path "$app/Contents/Resources/python" -prune -o ! -path "$host" \
     \( -name '*.asar' -o -iname '*electron*' -o -iname '*chromium*' \

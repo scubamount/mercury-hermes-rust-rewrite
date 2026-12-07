@@ -130,6 +130,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "provider.usage" => on(Profile, &["view_model_options"]),
         "session.route"
         | "session.handoff"
         | "room.handoff"
@@ -145,6 +146,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "display.thumbnail"
         | "session.search"
         | "session.search.rebuild"
+        | "onboarding.state"
         | "free_tier.status"
         | "free_tier.provision"
         | "free_tier.ack_notice"

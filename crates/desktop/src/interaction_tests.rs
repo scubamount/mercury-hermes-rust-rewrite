@@ -494,6 +494,67 @@ pub(super) fn isolated_ui_test(run: impl FnOnce()) {
     }
 }
 
+/// Where the label of the control under the pointer `at` is drawn, in a window of size `window`.
+pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size, at: iced::Point) -> iced::Rectangle {
+    use iced_core::{Event, Layout, Shell, clipboard, layout::Limits, mouse, renderer::Headless, widget::Tree};
+    let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, window));
+    let (layout, viewport) = (Layout::new(&node), iced::Rectangle::with_size(window));
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(&mut tree, &Event::Mouse(mouse::Event::CursorMoved { position: at }), layout, mouse::Cursor::Available(at),
+        &renderer, &mut clipboard::Null, &mut Shell::new(&mut messages), &viewport);
+    let mut overlay = element.as_widget_mut().overlay(&mut tree, layout, &renderer, &viewport, iced::Vector::ZERO).expect("the pointer is on a labelled control");
+    let shown = overlay.as_overlay_mut().layout(&renderer, window);
+    // The label is the innermost overlay: the one that holds only its text.
+    let mut label = Layout::new(&shown);
+    while let Some(inner) = label.children().next().filter(|inner| inner.children().next().is_some()) { label = inner; }
+    label.bounds()
+}
+
+#[test]
+fn a_rail_button_shows_its_label_beside_it_on_the_side_that_faces_into_the_window() {
+    isolated_ui_test(|| {
+        let window = iced::Size::new(1220.0, 800.0);
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        // Terminal, the developer rail's second button: 30 wide in the middle of its column.
+        let terminal = iced::Point::new(window.width - portal_shell::DEV_RAIL / 2.0, 83.0);
+        let label = label_shown(app.view(), window, terminal);
+        assert_eq!(label.x + label.width, terminal.x - 15.0 - 8.0, "the label ends a gap before the button");
+        assert!(label.x >= 0.0 && label.y < terminal.y && terminal.y < label.y + label.height, "and stays level with it");
+        // Chats, the global rail's first button: 36 wide in the middle of its column.
+        let chats = iced::Point::new(portal_shell::RAIL / 2.0, 88.0);
+        let label = label_shown(app.view(), window, chats);
+        assert_eq!(label.x, chats.x + 18.0 + 8.0, "the label starts a gap after the button");
+        assert!(label.y < chats.y && chats.y < label.y + label.height);
+    });
+}
+
+#[test]
+fn the_developer_rail_fills_the_button_of_the_pane_that_is_open() {
+    isolated_ui_test(|| {
+        use iced_core::renderer::Headless;
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.right_pane = Some(RightPane::Files);
+        let theme = ui::theme_for(app.dark);
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
+        ui.draw(&mut renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
+        let pixels = renderer.screenshot(iced::Size::new(1220, 800), 1.0, iced::Color::BLACK);
+        // A button's fill, in its corner clear of the glyph. The rail's buttons are 30 wide and 40 apart, from 28 down.
+        let fill = |button: usize| {
+            let (x, y) = (1220 - portal_shell::DEV_RAIL as usize / 2 - 11, 28 + 40 * button + 4);
+            pixels[(y * 1220 + x) * 4..][..4].to_vec()
+        };
+        // Library is never a pane, so its button shows the rail's plain fill over the same artwork.
+        let apart = |button: usize| fill(button).iter().zip(fill(3)).map(|(one, other)| u32::from(one.abs_diff(other))).sum::<u32>();
+        let (files, terminal) = (apart(0), apart(1));
+        assert!(files > 3 * terminal.max(2), "only Files is open: it is {files} from the plain fill, Terminal {terminal}");
+    });
+}
+
 #[test]
 fn a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account() {
     isolated_ui_test(|| {
@@ -599,6 +660,11 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
 
 /// Every text the window draws at 1220×800.
 fn texts(app: &Hermes) -> Vec<String> {
+    element_texts(app.view())
+}
+
+/// Every text `element` draws at 1220×800.
+fn element_texts(element: Element<'_, Message>) -> Vec<String> {
     use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
     struct Texts(Vec<String>);
     impl Operation for Texts {
@@ -606,7 +672,7 @@ fn texts(app: &Hermes) -> Vec<String> {
         fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) { self.0.push(text.to_owned()); }
     }
     let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
-    let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
+    let mut ui = iced_runtime::UserInterface::build(element, iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
     let mut found = Texts(Vec::new());
     ui.operate(&renderer, &mut found);
     found.0
@@ -930,26 +996,72 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
 #[test]
 fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
     isolated_ui_test(|| {
-        use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
+        use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
         struct Trigger(Option<Rectangle>);
         impl Operation for Trigger {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
             fn container(&mut self, id: Option<&Id>, bounds: Rectangle) { if id == Some(&Id::new(reasoning::TRIGGER)) { self.0 = Some(bounds); } }
         }
         let (mut app, _boot) = Hermes::new();
-        app.artwork = Some(shell_art::Artwork::Ascend);
+        app.artwork = None;
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
             max_output_tokens: None, supported_parameters: vec!["reasoning".into()], free: true, ..Default::default() }];
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
-        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
-        let mut found = Trigger(None);
-        ui.operate(&renderer, &mut found);
-        drop(ui);
-        assert!(found.0.is_some(), "the pill carries the menu's anchor");
-        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), found.0)));
+        let click = |app: &Hermes, renderer: &mut iced::Renderer| {
+            let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), renderer);
+            let mut found = Trigger(None);
+            ui.operate(renderer, &mut found);
+            let bounds = found.0.expect("the pill carries the menu's anchor");
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
+            );
+            (bounds, messages.iter().any(|message| matches!(message, Message::Reasoning(reasoning::Action::Open))))
+        };
+        let (bounds, opened) = click(&app, &mut renderer);
+        assert!(opened);
+        app.running = true;
+        assert!(!click(&app, &mut renderer).1);
+        app.running = false;
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        assert!(click(&app, &mut renderer).1);
+        app.running = true;
+        assert!(!click(&app, &mut renderer).1);
+        app.running = false;
+        app.artwork = None;
+        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(bounds))));
         let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
         assert_eq!(app.models.reasoning_label(app.config.kind), "High", "a pick from the opened menu sticks");
+    });
+}
+
+#[test]
+fn the_reasoning_menu_marks_the_current_effort_and_explains_the_ultra_fallback() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.config.kind = hermes_engine::ProviderKind::Auto;
+        app.models.catalog = vec![hermes_engine::models::Model {
+            id: app.config.model.clone(),
+            reasoning_efforts: vec!["high".into(), "max".into(), "ultra".into()],
+            ..Default::default()
+        }];
+        let menu = |app: &Hermes| element_texts(reasoning::overlay(app, iced::Rectangle::default(), true));
+        for (kind, effort, title) in [
+            (hermes_engine::ProviderKind::Auto, "ultra", "Ultra (sends Max on this route)"),
+            (hermes_engine::ProviderKind::Auto, "high", "High"),
+            (hermes_engine::ProviderKind::CliProxyApi, "ultra", "Ultra"),
+        ] {
+            app.config.kind = kind;
+            app.models.options.reasoning_effort = Some(effort.into());
+            let shown = menu(&app);
+            assert_eq!(shown.iter().filter(|label| label.as_str() == "●").count(), 1, "{shown:?}");
+            assert!(shown.windows(2).any(|row| row == ["●", title]), "{shown:?}");
+            if title == "High" {
+                assert!(shown.iter().any(|label| label == "Ultra"), "{shown:?}");
+            }
+        }
     });
 }
 
@@ -1074,4 +1186,381 @@ async fn composer_context_menu_actions() {
     assert_eq!(window.app.composer.text().trim_end(), "current chat");
 
     let _ = root;
+}
+
+#[test]
+fn transcript_text_is_paced_for_voice_and_hidden_windows() {
+    use stream_pacing::Mode;
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        assert_eq!(mode(&mut app), Mode::Visible);
+        let current = app.visibility_revision;
+        let _ = app.update(Message::WindowMinimized(current, Some(true)));
+        assert!(app.minimized);
+        let _ = app.update(Message::WindowMinimized(current.wrapping_sub(1), Some(false)));
+        assert!(app.minimized, "a stale minimize probe is ignored");
+        assert_eq!(mode(&mut app), Mode::Hidden);
+        app.voice.recording = true;
+        assert_eq!(mode(&mut app), Mode::LiveVoice, "dictation streams at once");
+        app.voice.wake_listening = true;
+        assert_eq!(mode(&mut app), Mode::Hidden, "a wake listener is not dictation");
+        app.voice.recording = false;
+        app.voice.wake_listening = false;
+        app.minimized = false;
+        assert_eq!(mode(&mut app), Mode::Visible);
+    });
+}
+
+/// The widget operations a task yields, drained while the runtime keeps running. A blocking drain
+/// (a nested `futures::executor::block_on`) parks this single-threaded test's only worker, so the
+/// first task that awaits runtime I/O never completes: on Linux, OS notification delivery opens a
+/// D-Bus connection. The bound covers a task that never answers at all: it is not a widget
+/// operation, and the mutation shards rerun this suite once per broken line.
+async fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced_core::widget::Operation>> {
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else { return vec![] };
+    let mut operations = vec![];
+    while let Ok(Some(action)) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+        if let iced_runtime::Action::Widget(operation) = action { operations.push(operation) }
+    }
+    operations
+}
+
+/// Pins the drain above: this task only finishes if the runtime advances while the stream is
+/// drained, so a blocking drain hangs here instead of in the focus fixture that a mutation shard
+/// reruns.
+#[tokio::test]
+async fn draining_a_task_that_awaits_runtime_io_does_not_deadlock() {
+    let task = Task::perform(async { tokio::time::sleep(Duration::from_millis(20)).await }, |_| Message::Frame(std::time::Instant::now()));
+    assert!(widget_operations(task).await.is_empty(), "a pending task is not a widget operation");
+}
+
+#[tokio::test]
+async fn the_composer_takes_focus_only_after_the_main_window_opens() {
+    if !in_isolated_profile() { return; }
+    let (mut app, boot) = Hermes::new();
+    let main = app.webview.window.expect("startup reserves the main window");
+    // The boot batch runs every startup task in parallel, so walk it only up to
+    // the window-open acknowledgement.
+    let mut stream = iced_runtime::task::into_stream(boot).expect("boot runs tasks");
+    let mut opened = false;
+    while !opened {
+        let Some(action) = tokio::time::timeout(Duration::from_secs(30), stream.next()).await.transpose() else {
+            panic!("the startup batch never opened the window. Last banner: {:?}", app.banner.as_ref().map(|b| &b.text));
+        };
+        let action = action.expect("the startup batch opened the window");
+        match action {
+            iced_runtime::Action::Widget(_) => panic!("a widget operation ran before the window opened"),
+            iced_runtime::Action::Window(iced_runtime::window::Action::Open(..)) => opened = true,
+            _ => {}
+        }
+    }
+    drop(stream);
+
+    assert!(!app.main_window_ready);
+    assert!(widget_operations(app.update(Message::WindowId(Some(iced::window::Id::unique())))).await.is_empty(), "another window does not acknowledge the main window");
+    let mut focus = widget_operations(app.update(Message::WindowId(Some(main)))).await;
+    assert_eq!(focus.len(), 1, "the open acknowledgement focuses the composer");
+    assert!(focuses_composer(&mut focus[0]), "and the operation targets {COMPOSER_ID}");
+    assert!(widget_operations(app.update(Message::WindowId(Some(main)))).await.is_empty(), "a later window event does not steal focus");
+
+    use iced_core::widget::{Id, Operation, operation::Focusable};
+    struct Probe { focused: bool, unfocused: bool }
+    impl Focusable for Probe {
+        fn is_focused(&self) -> bool { self.focused }
+        fn focus(&mut self) { self.focused = true; }
+        fn unfocus(&mut self) { self.unfocused = true; }
+    }
+    fn focuses_composer(operation: &mut Box<dyn Operation>) -> bool {
+        let mut probe = Probe { focused: false, unfocused: false };
+        operation.focusable(Some(&Id::new(COMPOSER_ID)), iced::Rectangle::default(), &mut probe);
+        probe.focused && !probe.unfocused
+    }
+}
+
+#[test]
+fn the_portal_theme_returns_when_the_kde_scheme_disappears() {
+    isolated_ui_test(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".config")).unwrap();
+        let scheme = home.path().join(".config/kdeglobals");
+        std::fs::write(&scheme, "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+        unsafe {
+            std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("KDE_FULL_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let (mut app, _boot) = Hermes::new();
+        app.appearance.preferences.mode = appearance::Mode::System;
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        assert!(app.system_dark, "the KDE scheme overrides the light portal event");
+        assert!(app.dark);
+
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemThemePoll);
+        assert!(!app.system_dark, "the poll falls back to the retained portal mode");
+        assert!(!app.dark);
+
+        std::fs::write(&scheme, "[General]\nColorScheme=BreezeDark\n").unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Dark));
+        assert!(app.portal_dark, "the latest portal event is retained");
+        assert!(app.system_dark, "and is used once the file is gone");
+    });
+}
+
+#[test]
+fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_are_ready() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::WindowId(None));
+        assert!(!app.main_window_ready);
+        let main = app.webview.window.expect("startup reserves the main window");
+        let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+        assert!(!app.main_window_ready, "another window cannot stand in for the main window");
+        let _ = app.update(Message::WindowId(Some(main)));
+        assert!(app.main_window_ready);
+        let before = app.visibility_revision;
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        assert_eq!(app.visibility_revision, before + 2, "each focus change is a new probe");
+    });
+}
+
+#[test]
+fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.history.turns.push(hermes_engine::Turn {
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
+            status: hermes_engine::Status::Interrupted,
+        });
+        app.rebuild_markdown();
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "Stopped. Partial response saved.") && !shown.iter().any(|t| t == "Continuing…"), "{shown:?}");
+        assert!(!app.offers_queue(true), "an idle chat sends instead of queueing");
+        app.chat.pause.completed(true, Some(1));
+        assert!(texts(&app).iter().any(|t| t == "Continuing…"));
+        assert!(app.offers_queue(true));
+        assert!(!app.offers_queue(false), "an empty draft has nothing to queue");
+        app.chat.pause = Default::default();
+        app.running = true;
+        assert!(app.offers_queue(true));
+    });
+}
+
+#[test]
+fn a_redirected_remote_reply_streams_into_its_own_entry() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.history.turns.push(hermes_engine::Turn {
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
+            status: hermes_engine::Status::Running,
+        });
+        app.rebuild_markdown();
+        let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload}));
+        let _ = app.gateway_update(event("message.correction", json!({"text": "Keep it short", "segment": 0})));
+        let _ = app.gateway_update(event("message.delta", json!({"text": "Short.", "segment": 1, "offset": 0})));
+        let entries = &app.history.turns[0].entries;
+        assert!(matches!(&entries[1], Entry::User { text } if text == "Keep it short"), "{entries:?}");
+        assert!(matches!(&entries[2], Entry::Assistant { text, .. } if text == "Short."), "{entries:?}");
+        assert_eq!(app.rendered[0].len(), entries.len());
+    });
+}
+
+fn compacted_history(app: &mut Hermes, summary: &str) {
+    let turn = |prompt: String, reply: &str| hermes_engine::Turn {
+        attachments: vec![], prompt, context: String::new(), model: "m".into(),
+        entries: vec![
+            Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
+            Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] },
+        ],
+        status: hermes_engine::Status::Complete,
+    };
+    app.history.turns = vec![turn("a".repeat(4000), &"b".repeat(4000)), turn("p".repeat(1000), "done")];
+    if !summary.is_empty() {
+        let mut saved = serde_json::to_value(&app.history).unwrap();
+        saved["summary"] = json!({"through": 1, "text": summary});
+        app.history = serde_json::from_value(saved).unwrap();
+    }
+}
+
+#[test]
+fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        compacted_history(&mut app, &"s".repeat(400));
+        assert_eq!(app.context_parts(), [("Your messages", 250), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
+    });
+}
+
+#[test]
+fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_is_one() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        app.statusbar.preferences.hidden.remove("context-usage");
+        // 2,251 tokens of 9,004: exactly a quarter.
+        app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), context_length: Some(9004), ..Default::default() }];
+        app.statusbar.menu = Some(statusbar::Menu::Context);
+        compacted_history(&mut app, "");
+        for turn in &mut app.history.turns { turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. })); }
+        let shown = texts(&app);
+        assert!(shown.iter().any(|text| text == "2.3k / 9.0k · 25%"), "{shown:?}");
+        assert!(shown.iter().any(|text| text == "~25% full"), "{shown:?}");
+        assert!(shown.iter().any(|text| text == "Tool results"), "a kind with nothing in it still has its row");
+        assert!(!shown.iter().any(|text| text == "Summary"));
+        compacted_history(&mut app, &"s".repeat(400));
+        assert!(texts(&app).iter().any(|text| text == "Summary"));
+    });
+}
+
+#[test]
+fn the_composer_offers_reasoning_for_a_model_that_supports_either_parameter() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        let label = app.models.reasoning_label(app.config.kind).to_owned();
+        let count = |app: &Hermes| texts(app).iter().filter(|text| **text == label).count();
+        let model = |parameter: &str| hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), supported_parameters: vec![parameter.into()], ..Default::default() };
+        app.models.catalog = vec![model("temperature")];
+        let without = count(&app);
+        for parameter in ["reasoning", "reasoning_effort"] {
+            app.models.catalog = vec![model(parameter)];
+            assert_eq!(count(&app), without + 1, "{parameter}");
+        }
+    });
+}
+
+#[test]
+fn scrolling_back_to_the_bottom_reanchors_once() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let offset = widget::scrollable::AbsoluteOffset { x: 0.0, y: 400.0 };
+        app.follow_stream = false;
+        let resumed = app.update_inner(Message::Scrolled(false, true, offset));
+        assert!(app.follow_stream);
+        assert!(iced_runtime::task::into_stream(resumed).is_some(), "the view snaps to the end");
+        let following = app.update_inner(Message::Scrolled(false, true, offset));
+        assert!(iced_runtime::task::into_stream(following).is_none(), "already anchored");
+    });
+}
+
+#[test]
+fn a_finished_reply_is_read_while_the_wake_listener_holds_the_microphone() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.voice.voices = vec![voice::Voice { id: "v".into(), name: "Fixture".into() }];
+        let reads = |app: &mut Hermes, edit: &dyn Fn(&mut voice::State)| {
+            let voice = &mut app.voice;
+            (voice.preferences.auto_read, voice.conversation, voice.recording, voice.authorizing, voice.finishing, voice.wake_listening) =
+                (false, false, false, false, false, false);
+            edit(voice);
+            app.reads_replies_now()
+        };
+        assert!(reads(&mut app, &|v| v.preferences.auto_read = true));
+        assert!(reads(&mut app, &|v| v.conversation = true));
+        assert!(!reads(&mut app, &|_| {}));
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.recording = true; }), "dictation is not talked over");
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.authorizing = true; }));
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.finishing = true; }));
+        assert!(reads(&mut app, &|v| { v.preferences.auto_read = true; v.recording = true; v.wake_listening = true; }));
+    });
+}
+
+#[test]
+fn a_new_window_carries_the_remote_scope_of_the_chat_it_opens() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.chat.scope = Some("p1".into());
+        assert_eq!(app.window_scope("chat"), WindowScope::default(), "a local chat has no remote scope");
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.connections.config.mode = connections::Mode::Remote;
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "test-token").unwrap();
+        app.refresh_gateway_route();
+        let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+        let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
+        app.open_gateway_chat(summary.clone());
+        app.chat.scope = Some("p1".into());
+        let group = hermes_library::RosterAudience::Group { group_id: "g1".into() };
+        app.sessions = vec![SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary }];
+        assert_eq!(app.window_scope("group-chat"), WindowScope { project: None, roster: Some(group) });
+        let project = app.window_scope("remote-a");
+        assert_eq!(project, WindowScope { project: Some("p1".into()), roster: None });
+        assert_eq!(WindowScope::default().args("s1"), ["--open-session", "s1"]);
+        assert_eq!(project.args("s1")[2], "--open-scope");
+    });
+}
+#[test]
+fn a_prompt_is_not_queued_without_its_loading_attachment() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.running = true;
+        app.draft_files.pending = 1;
+        app.composer = text_editor::Content::with_text("What is in this file?");
+        let _task = app.update(Message::QueueCurrent);
+        assert_eq!(app.composer.text().trim(), "What is in this file?");
+        assert!(app.chat.pending_queue.is_empty() && !app.chat.submitting);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment")));
+        app.banner = None;
+        app.draft_files.pending = 0;
+        let _task = app.update(Message::QueueCurrent);
+        assert!(!app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the attachment")));
+    });
+}
+
+#[test]
+fn a_draft_with_only_a_finished_file_can_be_sent_from_the_button() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(!app.composer_has_payload());
+        let dir = tempfile::tempdir().unwrap();
+        let file = hermes_engine::Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"fixture notes").unwrap();
+        app.draft_files.files.push(file);
+        assert!(app.composer_has_payload());
+    });
+}
+
+#[test]
+fn a_new_window_starts_in_the_scope_of_the_chat_it_opens() {
+    let group = WindowScope { project: None, roster: Some(hermes_library::RosterAudience::Group { group_id: "g1".into() }) };
+    let project = WindowScope { project: Some("p1".into()), roster: None };
+    for scope in [group, project] {
+        let args = ["mercury", "--open-session", "s1", "--open-scope"].map(String::from).into_iter()
+            .chain([serde_json::to_string(&scope).unwrap()]);
+        assert_eq!(WindowScope::from_args(args), scope);
+    }
+    assert_eq!(WindowScope::from_args(["mercury", "--open-session", "s1"].map(String::from)), WindowScope::default());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_files_pane_follows_a_switch_to_another_chat() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let mut window = Window::new();
+    let library = window.app.library.as_ref().unwrap();
+    let chat = |name: &str| {
+        let workspace = library.root().join(name);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join(format!("{name}.txt")), "fixture").unwrap();
+        let project = library.add_project(&workspace).unwrap();
+        library.create_session(Some(&project.id), Some(name)).unwrap()
+    };
+    let (a, b) = (chat("first"), chat("second"));
+    window.app.sessions = vec![a.clone(), b.clone()];
+    window.dispatch(Message::SelectChat(a.id));
+    window.dispatch(Message::Navigate(Screen::Files));
+    window.until(|app| texts(app).iter().any(|text| text == "first.txt")).await;
+    window.dispatch(Message::SelectChat(b.id.clone()));
+    assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
+    window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
 }

@@ -1,6 +1,6 @@
 //! Private named endpoint credentials. A credential is only returned to its
 //! exact canonical endpoint scope, never copied when a URL or host changes.
-use crate::{Config, ProviderKind};
+use crate::{Config, ProviderKind, models::NativeRoute};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,12 @@ pub struct EndpointProfile {
     pub has_key: bool,
     #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
     pub kind: ProviderKind,
+    /// The native protocol last chosen for this endpoint's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// The complete native route saved with this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeRoute>,
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -36,7 +42,24 @@ struct Record {
     kind: ProviderKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     cliproxyapi: String,
+    /// Older records stored only the protocol. Read it as a route and rewrite it as `native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeRoute>,
 }
+
+impl Record {
+    fn native_route(&self) -> Option<NativeRoute> {
+        self.native.clone().or_else(|| {
+            self.protocol.clone().map(|protocol| NativeRoute {
+                protocol: Some(protocol),
+                ..Default::default()
+            })
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct Document {
     #[serde(default)]
@@ -94,6 +117,7 @@ impl EndpointStore {
                 endpoints.push(EndpointProfile {
                     id: entry.id, name: entry.name, base_url: entry.config.base_url,
                     model: entry.config.model, has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                    protocol: None, native: None,
                 });
             }
         }
@@ -206,11 +230,25 @@ impl EndpointStore {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
             )
         });
-        ensure!(
-            doc.endpoints.iter().any(|record| record.id == id)
-                || !self.configured().iter().any(|entry| entry.id == id),
-            "Edit this CLIProxyAPI instance in config.yaml",
-        );
+        if !doc.endpoints.iter().any(|record| record.id == id)
+            && let Some(entry) = self.configured().into_iter().find(|entry| entry.id == id)
+        {
+            // config.yaml owns the instance. Choosing one of its models is not an edit: the caller
+            // keeps that choice with its own preferences, so nothing is written here.
+            ensure!(
+                entry.name == name.trim()
+                    && entry.config.kind == config.kind
+                    && scope_for(&entry.config.base_url, entry.config.kind)? == scope
+                    && entry.config.api_key.trim() == config.api_key.trim()
+                    && entry.config.cliproxyapi == config.cliproxyapi,
+                "Edit this CLIProxyAPI instance in config.yaml",
+            );
+            return Ok(EndpointProfile {
+                id, name: entry.name, base_url: scope, model: config.model.trim().into(),
+                has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                protocol: None, native: None,
+            });
+        }
         let record = Record {
             id: id.clone(),
             name: name.trim().into(),
@@ -224,6 +262,9 @@ impl EndpointStore {
                     crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
                 _ => String::new(),
             },
+            protocol: None,
+            native: doc.endpoints.iter().find(|record| record.id == id)
+                .and_then(Record::native_route),
         };
         let result = public(&record);
         if let Some(index) = doc.endpoints.iter().position(|existing| existing.id == id) {
@@ -234,6 +275,52 @@ impl EndpointStore {
         }
         self.write(&doc)?;
         Ok(result)
+    }
+    /// Store the native protocol chosen for this endpoint's selected model.
+    pub fn set_protocol(&self, id: &str, protocol: Option<&str>) -> Result<()> {
+        let route = protocol.map(|protocol| NativeRoute {
+            protocol: Some(protocol.to_owned()),
+            ..Default::default()
+        });
+        self.set_route(id, route.as_ref())
+    }
+    /// Store the complete native route for this endpoint's selected model.
+    pub fn set_route(&self, id: &str, route: Option<&NativeRoute>) -> Result<()> {
+        if let Some(route) = route {
+            route.validate()?;
+        }
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let Some(record) = doc.endpoints.iter_mut().find(|record| record.id == id) else {
+            return Ok(());
+        };
+        record.protocol = None;
+        record.native = route.filter(|route| !route.is_empty()).cloned();
+        self.write(&doc)
+    }
+    /// The native route saved with this endpoint, if any.
+    pub fn native_route(&self, id: &str) -> Result<Option<NativeRoute>> {
+        let _guard = self.lock()?;
+        Ok(self.read()?.endpoints.iter().find(|record| record.id == id)
+            .and_then(Record::native_route))
+    }
+
+    /// The native route saved for the endpoint and model this config names. Used by callers
+    /// that have a provider config but not the desktop's per-model options.
+    pub fn native_route_for_config(&self, config: &Config) -> Result<Option<NativeRoute>> {
+        let Ok(scope) = scope_for(&config.base_url, config.kind) else {
+            return Ok(None);
+        };
+        let model = if config.kind.is_opencode_go() {
+            crate::provider::opencode_go_model_id(&config.model)
+        } else {
+            config.model.trim()
+        };
+        let _guard = self.lock()?;
+        Ok(self.read()?.endpoints.iter()
+            .find(|record| record.kind == config.kind && record.model == model
+                && record.scope == scope)
+            .and_then(Record::native_route))
     }
     pub fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock()?;
@@ -304,6 +391,7 @@ impl EndpointStore {
     }
 }
 fn public(record: &Record) -> EndpointProfile {
+    let native = record.native_route();
     EndpointProfile {
         id: record.id.clone(),
         name: record.name.clone(),
@@ -311,6 +399,8 @@ fn public(record: &Record) -> EndpointProfile {
         model: record.model.clone(),
         has_key: !record.api_key.is_empty(),
         kind: record.kind,
+        protocol: native.as_ref().and_then(|route| route.protocol.clone()),
+        native,
     }
 }
 fn reject_link(path: &Path) -> Result<()> {
@@ -378,4 +468,109 @@ mod tests {
         store.list().unwrap();
         release.join().unwrap();
     }
+
+    #[test]
+    fn a_legacy_protocol_only_record_reads_as_a_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        fs::write(dir.path().join("endpoints.json"), serde_json::json!({
+            "endpoints": [{
+                "id": "legacy",
+                "name": "Legacy Go",
+                "base_url": crate::OPENCODE_GO,
+                "model": "kimi-k3",
+                "scope": crate::OPENCODE_GO,
+                "api_key": "legacy-fixture-key",
+                "kind": "opencode_go",
+                "protocol": "responses"
+            }]
+        }).to_string()).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let profile = store.list().unwrap().into_iter().find(|profile| profile.id == "legacy").unwrap();
+        assert_eq!(profile.protocol.as_deref(), Some("responses"));
+        assert_eq!(profile.native.unwrap().protocol.as_deref(), Some("responses"));
+        assert_eq!(store.native_route("legacy").unwrap().unwrap().protocol.as_deref(), Some("responses"));
+
+        store.set_route("legacy", Some(&NativeRoute {
+            protocol: Some("messages".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            ..Default::default()
+        })).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
+        assert!(document["endpoints"][0].get("protocol").is_none(), "the legacy field is rewritten as native");
+        assert_eq!(document["endpoints"][0]["native"]["protocol"], "messages");
+        assert_eq!(store.native_route("legacy").unwrap().unwrap().reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+    #[test]
+    fn set_protocol_writes_a_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(None, "Go", &config).unwrap();
+        store.set_protocol(&saved.id, Some("responses")).unwrap();
+        assert_eq!(store.native_route(&saved.id).unwrap().unwrap().protocol.as_deref(), Some("responses"));
+        let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
+        assert!(document["endpoints"][0].get("protocol").is_none());
+        assert_eq!(document["endpoints"][0]["native"]["protocol"], "responses");
+    }
+
+    #[test]
+    fn saving_an_existing_endpoint_keeps_its_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(Some("kept"), "Go", &config).unwrap();
+        store.set_route(&saved.id, Some(&NativeRoute {
+            protocol: Some("responses".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            ..Default::default()
+        })).unwrap();
+        let again = store.save(Some(&saved.id), "Go again", &config).unwrap();
+        assert_eq!(again.id, saved.id);
+        let route = store.native_route(&saved.id).unwrap().unwrap();
+        assert_eq!(route.protocol.as_deref(), Some("responses"));
+        assert_eq!(route.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn native_route_for_config_matches_kind_model_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = |model: &str| Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let other = store.save(None, "Other", &config("other")).unwrap();
+        store.set_route(&other.id, Some(&NativeRoute { protocol: Some("messages".into()), ..Default::default() })).unwrap();
+        let wanted = store.save(None, "Kimi", &config("kimi-k3")).unwrap();
+        store.set_route(&wanted.id, Some(&NativeRoute { protocol: Some("responses".into()), ..Default::default() })).unwrap();
+
+        let found = store.native_route_for_config(&config("opencode-go/kimi-k3")).unwrap().unwrap();
+        assert_eq!(found.protocol.as_deref(), Some("responses"));
+        let other_found = store.native_route_for_config(&config("other")).unwrap().unwrap();
+        assert_eq!(other_found.protocol.as_deref(), Some("messages"));
+
+        let mut kind = config("kimi-k3");
+        kind.kind = ProviderKind::Auto;
+        assert!(store.native_route_for_config(&kind).unwrap().is_none());
+    }
+
 }

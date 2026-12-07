@@ -339,6 +339,10 @@ mod tests {
         encoder.finish().unwrap()
     }
     fn sha(c: char) -> String { std::iter::repeat_n(c, 40).collect() }
+    /// The `apify` plugin's published commit. This is catalog data, not a credential: the
+    /// revision `plugin-catalog/apify.yaml` pins. Named once because Gitleaks reads an inline
+    /// 40-hex literal next to a plugin name as a generic API key.
+    const APIFY_COMMIT: &str = "f67023a651097ed00576282b8bd4571897b28bdf";
     fn record(name: &str, sha: &str, enabled: bool) -> Installed {
         let source = PluginSource { repository: "https://github.com/a/b".into(), commit: sha.into(), subdir: String::new() };
         let provenance = super::super::PluginProvenance {
@@ -534,5 +538,114 @@ mod tests {
         assert!(!due(&ran, now + INTERVAL_SECS - 1));
         assert!(due(&ran, now + INTERVAL_SECS));
         assert!(due(&ran, now - 60), "a clock set back does not stall updates");
+    }
+
+    /// Maintenance: rebuild the bundled snapshot from a downloaded catalog. Every system's plugins
+    /// stay in, because the bundled copy has to serve a fresh profile on macOS, Windows and Linux.
+    #[test]
+    #[ignore]
+    fn refresh_the_bundled_catalog_from_a_download() {
+        let body = fs::read(std::env::var("HERMES_CATALOG_JSON").unwrap()).unwrap();
+        let out = std::env::var("HERMES_CATALOG_ASSET").unwrap();
+        let live: Value = serde_json::from_slice(&body).unwrap();
+        let withdrawn: Vec<Withdrawn> = live["removed"].as_array().into_iter().flatten()
+            .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
+        let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+        let rows: Vec<Row> = live["entries"].as_array().unwrap().iter()
+            .filter(|entry| entry["hidden"].as_bool() != Some(true))
+            .map(|entry| {
+                let name = field(entry, "name");
+                let repo = field(entry, "repo");
+                let url = entry["docs_url"].as_str().filter(|url| url.starts_with("https://")).map_or_else(|| repo.clone(), str::to_owned);
+                let title = entry["title"].as_str().filter(|title| !title.is_empty()).map_or_else(|| name.clone(), str::to_owned);
+                Row { description: field(entry, "description"), category: field(entry, "category"), url, name: name.clone(),
+                    entry: CatalogEntry { name, title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") } }
+            })
+            .filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name))
+            .filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok())
+            .collect();
+        let gz = encode(&rows).unwrap();
+        fs::write(&out, &gz).unwrap();
+        println!("rows={} bytes={} generated_at={}", rows.len(), gz.len(), live["generated_at"]);
+    }
+
+    /// The reviewed slate the bundled snapshot was taken from (published 2026-12-06T01:35:58Z):
+    /// 2,899 entries, 66 of them published since the last snapshot, 76 with a moved pin. A
+    /// regeneration that is filtered to the refreshing host, or taken from a stale download, fails
+    /// here before it can ship a fallback catalog that hides plugins or offers old pins.
+    #[test]
+    fn the_bundled_catalog_is_the_reviewed_slate() {
+        let rows = bundled();
+        assert_eq!(rows.len(), 2899, "the bundled catalog is stale; regenerate it from the published catalog");
+        const OFFICIAL: &str = "https://github.com/NousResearch/hermes-official-plugins";
+        for (name, subdir) in [("hermes-memory-wiki", "memory-wiki"), ("bubblewrap", "bubblewrap"),
+            ("homeassistant", "homeassistant"), ("spotify", "spotify"), ("camofox", "camofox")] {
+            let row = rows.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("{name} is not in the bundled catalog"));
+            assert_eq!((row.entry.repo.as_str(), row.entry.subdir.as_str()), (OFFICIAL, subdir), "{name} source");
+            assert_eq!(row.entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b", "{name} pin");
+        }
+        let apify = rows.iter().find(|row| row.name == "apify").expect("apify is not in the bundled catalog");
+        assert_eq!(apify.entry.sha, APIFY_COMMIT, "a pin that moved with this refresh");
+        for name in ["cube-memory", "deepseek-tts", "shinjuku-ai"] {
+            assert!(rows.iter().any(|row| row.name == name), "{name} was published with this slate");
+        }
+        for name in ["apple-keychain", "account-switcher", "android-emulator"] {
+            assert!(rows.iter().any(|row| row.name == name), "{name} only runs on a system other than this one");
+        }
+    }
+
+    /// A profile that has never fetched still sees the snapshot's pins, and a fetch that works
+    /// afterwards replaces them.
+    #[test]
+    fn a_fresh_profile_reads_the_bundled_pins_until_a_fetch_takes_precedence() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!cache(home.path()).exists());
+
+        let status = apply_catalog(home.path(), Err(anyhow::anyhow!("no network"))).unwrap();
+        assert!(status.catalog_error.is_some(), "a failed refresh is reported, not hidden");
+        let rows = catalog(home.path());
+        assert_eq!(rows.len(), bundled().len(), "the bundled catalog is the fallback");
+        let memory = rows.iter().find(|row| row.name == "hermes-memory-wiki").expect("the refreshed pin is readable");
+        assert_eq!(memory.entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b");
+        let apify = rows.iter().find(|row| row.name == "apify").expect("a pin that moved with the refresh is readable");
+        assert_eq!(apify.entry.sha, APIFY_COMMIT);
+        assert!(rows.iter().any(|row| row.name == "cube-memory"), "an entry published with the refresh is readable");
+
+        let body = live(serde_json::json!([
+            {"name": "hermes-memory-wiki", "repo": "https://github.com/NousResearch/hermes-official-plugins", "sha": sha('a'), "subdir": "memory-wiki"},
+        ]), serde_json::json!([]));
+        let status = apply_catalog(home.path(), Ok(Fetched::Changed { body, etag: Some("\"v1\"".into()) })).unwrap();
+        assert_eq!(status.catalog_error, None);
+        assert_eq!(catalog(home.path())[0].entry.sha, sha('a'), "a later fetch outranks the snapshot");
+    }
+
+    /// The refreshed pins go through the same provenance door as before: an installation that
+    /// knows which repository and folder it came from moves, one that does not stays put.
+    #[test]
+    fn an_installed_plugin_follows_the_refreshed_bundled_pin_through_provenance() {
+        let home = tempfile::tempdir().unwrap();
+        let old_pin = sha('0');
+        let row = bundled().into_iter().find(|row| row.name == "hermes-memory-wiki").expect("memory wiki is bundled");
+        let source = PluginSource::from_catalog(&CatalogEntry { sha: old_pin.clone(), ..row.entry }).unwrap();
+        assert!(source.repository.ends_with("hermes-official-plugins"), "the recorded source is the catalog's own");
+        let provenance = super::super::PluginProvenance {
+            version: 1, source, checkout_sha256: String::new(), python_requirements: Vec::new(), python_packages_sha256: None,
+        };
+        let mut installed_memory = record("hermes-memory-wiki", &old_pin, false);
+        installed_memory.provenance = Some(provenance);
+        let mut unproven = record("bubblewrap", &old_pin, true);
+        unproven.provenance = None;
+        write_installed(home.path(), &[installed_memory, unproven]);
+
+        let outcomes = update_all(home.path(), &bundled(), |_, entry, previous| {
+            assert_eq!(previous.commit, old_pin, "the update starts from the installed pin");
+            assert_eq!(entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b");
+            Ok(record(&entry.name, &entry.sha, false))
+        }).unwrap();
+
+        assert_eq!(outcomes, [Outcome::Updated {
+            name: "hermes-memory-wiki".into(), from: old_pin,
+            to: "f814c83d070944b376f16b20379867d64cef3d4b".into(),
+        }], "only the installation with matching provenance moves");
     }
 }

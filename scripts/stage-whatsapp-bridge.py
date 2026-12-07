@@ -14,17 +14,16 @@ def main() -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for asset in ("bridge.mjs", "package.json", "package-lock.json"):
         shutil.copyfile(source / asset, destination / asset)
-    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
-    node = shutil.which("node")
-    if not npm or not node:
-        raise SystemExit("Node.js 20 or newer and npm are required to package the WhatsApp bridge")
+    bun = os.environ.get("HERMES_BUN") or shutil.which("bun")
+    if not bun:
+        raise SystemExit("Bun 1.4 or newer is required to package the WhatsApp bridge")
     subprocess.run(
-        [npm, "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+        [bun, "install", "--frozen-lockfile", "--production", "--ignore-scripts", "--no-progress"],
         cwd=destination,
         check=True,
     )
     subprocess.run(
-        [node, "--input-type=module", "-e", "await import('@whiskeysockets/baileys')"],
+        [bun, "-e", "await import('@whiskeysockets/baileys')"],
         cwd=destination,
         check=True,
     )

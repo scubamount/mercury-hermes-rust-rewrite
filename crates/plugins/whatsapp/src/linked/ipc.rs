@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -93,13 +93,48 @@ pub(super) enum CallFailure {
     Rejected,
 }
 
+/// The Bun runtime for the linked-device bridge. Mercury runs the bridge under Bun only;
+/// there is no Node fallback. An explicit `HERMES_BUN` wins, then `PATH`, then the standard
+/// per-user install locations (the desktop may be launched without a shell profile).
+fn bun_runtime() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "bun.exe" } else { "bun" };
+    if let Some(configured) = std::env::var_os("HERMES_BUN") {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Some(configured);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut candidates = Vec::new();
+    if let Some(home) = home {
+        candidates.push(home.join(".bun").join("bin").join(name));
+        candidates.push(home.join(".local").join("bin").join(name));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("bun").join("bin").join(name));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 impl Bridge {
     pub fn launch(script: &Path) -> Result<Self, ConnectionFailure> {
-        let mut command = Command::new("node");
+        let mut command = Command::new(bun_runtime().ok_or(ConnectionFailure::Configuration)?);
         command
             .arg(script)
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
+            .env_remove("BUN_OPTIONS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -1,0 +1,50 @@
+name: Warm cache
+# Builds main's test binaries so pull requests start from a warm dependency cache. It publishes
+# nothing, and the release builds in build.yml never restore a cache.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: warm-cache
+  cancel-in-progress: true
+jobs:
+  # Pull requests can only restore caches saved on their own branch or on main, and main never saved
+  # one, so every new pull request compiled ~1,400 crates from scratch. This job only saves: it
+  # builds the test binaries and leaves the cache for pull requests. No release job restores it.
+  warm-cache:
+    name: Warm the pull request cache (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+      - if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - if: runner.os != 'Windows'
+        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-run
+        shell: bash

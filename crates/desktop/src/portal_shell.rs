@@ -18,6 +18,8 @@ const RAIL_BUTTON: f32 = 36.0;
 const RAIL_TOP: f32 = 70.0;
 /// --portal-rail-gap.
 const RAIL_GAP: f32 = 8.0;
+/// Between a rail button and its label, so the pointer on the button leaves the label readable.
+const RAIL_LABEL_GAP: f32 = 8.0;
 /// --portal-radius-frame.
 const FRAME_RADIUS: f32 = 15.0;
 /// The frame's top inset from the window edge, and its floor above the status band.
@@ -82,7 +84,13 @@ pub(super) fn mono() -> Font { Font::with_name("JetBrains Mono") }
 /// set in the mono face instead of faking the tracking with spaces the font cannot draw.
 pub(super) fn caption(label: &str) -> String { label.to_uppercase() }
 
+/// A square button on the global rail. Its label opens on its right, into the window.
 fn chrome_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, selected: bool, dark: bool, size: f32) -> Element<'a, Message> {
+    rail_button(glyph, label, message, selected, dark, size, tooltip::Position::Right)
+}
+
+/// A rail's square button. Its label opens on `label_side`, the side that faces into the window.
+fn rail_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, selected: bool, dark: bool, size: f32, label_side: tooltip::Position) -> Element<'a, Message> {
     let ink = roles::ink(dark, if selected { 1.0 } else { 0.4 });
     let face = button(container(icon(glyph, (size * 0.55) as u16, ink)).center_x(Fill).center_y(Fill)).width(size).height(size).padding(0)
         .on_press_maybe(message)
@@ -90,7 +98,7 @@ fn chrome_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, sele
             background: Some(roles::rail_fill(dark, if selected { 2 } else if matches!(status, button::Status::Hovered | button::Status::Pressed) { 1 } else { 0 }).into()),
             text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
-    tooltip(face, text(label).size(11), tooltip::Position::Right).into()
+    tooltip(face, text(label).size(11), label_side).gap(RAIL_LABEL_GAP).into()
 }
 
 /// portal-free-tier-sign-in.tsx: Figma 906:19409's brand-filled user button.
@@ -103,7 +111,7 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
             background: Some(if matches!(status, button::Status::Hovered | button::Status::Pressed) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
             text_color: Color::WHITE, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
-    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).into()
+    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
 }
 
 impl Hermes {
@@ -224,15 +232,15 @@ impl Hermes {
     fn developer_rail(&self) -> Element<'_, Message> {
         let dark = self.dark;
         let pane = |glyph: &'static str, label: &'static str, screen: Screen, which: RightPane| {
-            chrome_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0)
+            rail_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0, tooltip::Position::Left)
         };
         let rail = column![
             Space::new().height(18),
             pane("folder", "Files", Screen::Files, RightPane::Files),
             pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
             pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),
-            chrome_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0),
-            chrome_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0),
+            rail_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
+            rail_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
         ].spacing(10).align_x(Alignment::Center);
         mouse_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL)).on_press(Message::DragWindow).into()
     }
@@ -491,15 +499,16 @@ impl Hermes {
         };
         let mode = self.profile_settings.saved.approval_mode.as_str();
         let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
                 .padding([2, 4]).style(quiet_button).on_press(Message::Statusbar(statusbar::Action::Approval)),
             Space::new().width(Fill),
-            pill(ui::short(self.models.model_label(&self.config), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
+            pill(ui::short(self.models.model_label(&shown), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
         ].spacing(6).align_y(Alignment::Center);
-        if self.models.current_model(&self.config).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
+        if reasoning::supports(self) {
             // The menu opens at the element carrying this id; without it the pill did nothing.
-            top = top.push(container(pill(self.models.reasoning_label(self.config.kind).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
+            top = top.push(container(pill(reasoning::label(self).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
         }
         let dictating = self.voice.recording && !self.voice.wake_listening;
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)

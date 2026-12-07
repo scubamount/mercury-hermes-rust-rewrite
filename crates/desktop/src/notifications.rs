@@ -38,16 +38,22 @@ pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)-
     }
 }
 pub(super) fn on_event(app:&Hermes,event:&Message)->Task<Message>{
+    match alert_for(app,event) { Some(body)=>send(body,app.notifications.prefs.mute,false), None=>Task::none() }
+}
+/// What this message should announce, if anything. Notifications run before the chat update, so the
+/// chat's own rules are applied here: the window is in the background, the frame belongs to this
+/// connection, and a terminal frame has to be about the turn the chat is on.
+pub(super) fn alert_for(app:&Hermes,event:&Message)->Option<&'static str>{
     let state=&app.notifications;
-    if state.focused || !state.prefs.enabled {return Task::none();}
-    let Message::Gateway(epoch,update)=event else {return Task::none()};
-    if *epoch!=app.run_id {return Task::none();}
+    if state.focused || !state.prefs.enabled {return None;}
+    let Message::Gateway(epoch,update)=event else {return None};
+    if *epoch!=app.run_id {return None;}
     let known:Vec<&str>=app.approvals.iter().map(|approval|approval.call.id.as_str()).collect();
-    match alert(&state.prefs,&known,update) { Some(body)=>send(body,state.prefs.mute,false), None=>Task::none() }
+    alert(&state.prefs,&known,app.chat.generation,update)
 }
 /// The alert a gateway update for the open chat calls for. Approvals arrive in snapshots; `known`
-/// are the ones already shown.
-fn alert(prefs:&Prefs,known:&[&str],update:&remote::Update)->Option<&'static str>{
+/// are the ones already shown. `current_generation` is the turn the chat is on.
+fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Update)->Option<&'static str>{
     match update {
         remote::Update::Snapshot(snapshot) if prefs.approval => {
             let prompts=snapshot["prompts"].as_array().map(|prompts|prompts.iter().collect::<Vec<_>>())
@@ -55,11 +61,17 @@ fn alert(prefs:&Prefs,known:&[&str],update:&remote::Update)->Option<&'static str
             prompts.iter().filter_map(|prompt|prompt["prompt_id"].as_str().or(prompt["request_id"].as_str()))
                 .any(|id|!known.contains(&id)).then_some("Approval needed")
         }
-        remote::Update::Event(frame) if frame["type"]=="message.complete" => match remote::terminal_status(&frame["payload"])? {
-            hermes_engine::Status::Complete if prefs.ready=>Some("Response ready"),
-            hermes_engine::Status::Failed(_) if prefs.failed=>Some("Turn failed"),
-            _=>None,
-        },
+        remote::Update::Event(frame) if frame["type"]=="message.complete" => {
+            // A terminal frame from an earlier turn is stale: the chat view does not settle it
+            // (chat_view::update), so it must not announce a turn that is not on screen. A newer
+            // turn's frame is not stale; the chat records it for the snapshot that follows.
+            if remote::frame_generation(frame,current_generation)<current_generation {return None;}
+            match remote::terminal_status(&frame["payload"])? {
+                hermes_engine::Status::Complete if prefs.ready=>Some("Response ready"),
+                hermes_engine::Status::Failed(_) if prefs.failed=>Some("Turn failed"),
+                _=>None,
+            }
+        }
         _=>None,
     }
 }
@@ -198,20 +210,76 @@ mod tests {
     #[test]
     fn gateway_approvals_and_finished_turns_raise_alerts() {
         let prefs=Prefs::default();
+        let current=7;
         let snapshot=|prompts:serde_json::Value|remote::Update::Snapshot(json!({"running":true,"prompts":prompts}));
-        assert_eq!(alert(&prefs,&[],&snapshot(json!([{"prompt_id":"a"}]))),Some("Approval needed"));
-        assert_eq!(alert(&prefs,&["a"],&snapshot(json!([{"prompt_id":"a"}]))),None,"an approval already shown is not announced again");
-        assert_eq!(alert(&prefs,&["a"],&snapshot(json!([{"prompt_id":"a"},{"request_id":"b"}]))),Some("Approval needed"));
-        assert_eq!(alert(&prefs,&[],&remote::Update::Snapshot(json!({"pending_approval":{"request_id":"c"}}))),Some("Approval needed"));
-        assert_eq!(alert(&prefs,&[],&snapshot(json!([]))),None);
+        assert_eq!(alert(&prefs,&[],current,&snapshot(json!([{"prompt_id":"a"}]))),Some("Approval needed"));
+        assert_eq!(alert(&prefs,&["a"],current,&snapshot(json!([{"prompt_id":"a"}]))),None,"an approval already shown is not announced again");
+        assert_eq!(alert(&prefs,&["a"],current,&snapshot(json!([{"prompt_id":"a"},{"request_id":"b"}]))),Some("Approval needed"));
+        assert_eq!(alert(&prefs,&[],current,&remote::Update::Snapshot(json!({"pending_approval":{"request_id":"c"}}))),Some("Approval needed"));
+        assert_eq!(alert(&prefs,&[],current,&snapshot(json!([]))),None);
         let done=|status:&str|remote::Update::Event(json!({"type":"message.complete","payload":{"status":status,"error":"boom"}}));
-        assert_eq!(alert(&prefs,&[],&done("complete")),Some("Response ready"));
-        assert_eq!(alert(&prefs,&[],&done("failed")),Some("Turn failed"));
-        assert_eq!(alert(&prefs,&[],&done("interrupted")),None);
-        assert_eq!(alert(&prefs,&[],&remote::Update::Event(json!({"type":"message.delta","payload":{"text":"x"}}))),None);
+        assert_eq!(alert(&prefs,&[],current,&done("complete")),Some("Response ready"));
+        assert_eq!(alert(&prefs,&[],current,&done("failed")),Some("Turn failed"));
+        assert_eq!(alert(&prefs,&[],current,&done("interrupted")),None);
+        assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.delta","payload":{"text":"x"}}))),None);
+        let subagent=|status:&str|remote::Update::Event(json!({"type":"subagent.progress","payload":{"id":"child","delegation_id":"delegate","goal":"Subtask","status":status,"task_index":0,"task_count":1}}));
+        assert_eq!(alert(&prefs,&[],current,&subagent("completed")),None,"a subagent finishing is not this turn's completion");
+        assert_eq!(alert(&prefs,&[],current,&subagent("failed")),None,"a subagent failure is not this turn's failure");
         let quiet=Prefs{approval:false,ready:false,failed:false,..Prefs::default()};
-        assert_eq!(alert(&quiet,&[],&snapshot(json!([{"prompt_id":"a"}]))),None);
-        assert_eq!(alert(&quiet,&[],&done("complete")),None);
-        assert_eq!(alert(&quiet,&[],&done("failed")),None);
+        assert_eq!(alert(&quiet,&[],current,&snapshot(json!([{"prompt_id":"a"}]))),None);
+        assert_eq!(alert(&quiet,&[],current,&done("complete")),None);
+        assert_eq!(alert(&quiet,&[],current,&done("failed")),None);
+    }
+
+    #[test]
+    fn a_stale_turn_never_raises_a_completion_or_failure_alert() {
+        let prefs=Prefs::default();
+        let done=|generation:Option<u64>,status:&str|remote::Update::Event(match generation {
+            Some(generation)=>json!({"type":"message.complete","execution_generation":generation,"payload":{"status":status,"error":"boom"}}),
+            None=>json!({"type":"message.complete","payload":{"status":status,"error":"boom"}}),
+        });
+        assert_eq!(alert(&prefs,&[],12,&done(Some(11),"complete")),None,"an earlier turn's completion is stale");
+        assert_eq!(alert(&prefs,&[],12,&done(Some(11),"failed")),None,"an earlier turn's failure is stale");
+        assert_eq!(alert(&prefs,&[],12,&done(Some(12),"complete")),Some("Response ready"));
+        assert_eq!(alert(&prefs,&[],12,&done(Some(12),"failed")),Some("Turn failed"));
+        assert_eq!(alert(&prefs,&[],12,&done(Some(13),"complete")),Some("Response ready"),"a newer turn is not stale");
+        assert_eq!(alert(&prefs,&[],12,&done(None,"complete")),Some("Response ready"),"a frame without a generation belongs to the current turn");
+        let quiet=Prefs{ready:false,failed:false,..Prefs::default()};
+        assert_eq!(alert(&quiet,&[],12,&done(Some(12),"complete")),None);
+        assert_eq!(alert(&quiet,&[],12,&done(Some(12),"failed")),None);
+    }
+
+    /// The dispatch the desktop runs while it is in the background. Both frames arrive on the one
+    /// connection; only the live turn may announce, and the preferences still decide.
+    #[test]
+    fn a_background_window_announces_only_this_connections_current_turn() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app,_boot)=crate::Hermes::new();
+            app.run_id=4;
+            app.chat.generation=12;
+            app.notifications.focused=false;
+            let done=|generation:u64,status:&str|Message::Gateway(4,remote::Update::Event(json!({
+                "type":"message.complete","execution_generation":generation,
+                "payload":{"status":status,"error":"boom"},
+            })));
+            assert_eq!(alert_for(&app,&done(11,"complete")),None,"an older frame in this connection announces nothing");
+            assert_eq!(alert_for(&app,&done(11,"failed")),None,"an older frame's failure announces nothing either");
+            assert_eq!(alert_for(&app,&done(12,"complete")),Some("Response ready"));
+            app.notifications.prefs.ready=false;
+            assert_eq!(alert_for(&app,&done(12,"complete")),None,"the preference still decides");
+            app.notifications.prefs.ready=true;
+            app.notifications.prefs.failed=false;
+            assert_eq!(alert_for(&app,&done(12,"failed")),None,"the failure preference still decides");
+            app.notifications.prefs.failed=true;
+            app.notifications.focused=true;
+            assert_eq!(alert_for(&app,&done(12,"complete")),None,"a focused window announces nothing");
+            app.notifications.focused=false;
+            let other=Message::Gateway(3,remote::Update::Event(json!({
+                "type":"message.complete","execution_generation":12,"payload":{"status":"complete"},
+            })));
+            assert_eq!(alert_for(&app,&other),None,"another connection's frame is ignored");
+            let approval=Message::Gateway(4,remote::Update::Snapshot(json!({"running":true,"prompts":[{"prompt_id":"a","execution_generation":12}]})));
+            assert_eq!(alert_for(&app,&approval),Some("Approval needed"),"approvals still announce");
+        });
     }
 }

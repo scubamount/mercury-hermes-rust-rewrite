@@ -60,6 +60,8 @@ The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
 
+Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
+
 The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
 Private local discovery advertises `session-authority-v1` for the running owner. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket mints interactive WebSocket tickets scoped to its profile.
@@ -72,7 +74,7 @@ The listener binds to loopback over HTTP by default. Local routes require the li
 
 ### Published gateway
 
-Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. A supplied Origin must match the configured HTTPS origin. Forwarding headers do not establish an authority.
+Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential.
 
@@ -82,9 +84,11 @@ Configure at least one remote credential.
 
 After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging.
 
-Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades require a remote ticket, including when the underlying peer is a local proxy.
+Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades use a remote ticket, including when the underlying peer is a local proxy.
 
-A published native socket can create, attach to, and control sessions according to its grants. Profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
+Stock Hermes Desktop's **Session token** mode can connect to the configured published HTTPS host using the deployment token in `/api/ws?token=…`. This compatibility path requires the legacy WebSocket, the `file://` origin, and the query token as the sole explicit gateway credential. It grants the same remote profile access as a ticket minted with that deployment token.
+
+A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
 
 ### HTTP runs
 
@@ -190,8 +194,8 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
 | `session.rewind.preview`, `session.mutate` with `operation: "rewind"` | Review and rewind an idle, owned native conversation. The shortened transcript and rewind receipt commit together. |
 | `rollback.list`, `rollback.diff`, `rollback.restore` | Inspect and recover files in an opted-in session workspace. Restore uses the confirmation from `rollback.diff`. |
-| `provider.get` | Read the active provider's base URL, model, key-presence flag and source (`profile` or `environment`). The key is never returned. |
-| `provider.set` | Replace the active provider with `{base_url, model, api_key?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
+| `provider.get` | Read the active provider's base URL, model, key-presence flag, kind, saved native route (`protocol`, `api_base_url`, `reasoning_field`, `reasoning_efforts`) and source (`profile` or `environment`). The key is never returned. |
+| `provider.set` | Replace the active provider with `{base_url, model, api_key?, kind?, protocol?, api_base_url?, reasoning_field?, reasoning_efforts?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Omitting the native route fields clears them; `protocol` is accepted only for `opencode_go`. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
 | `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
@@ -222,6 +226,8 @@ A minimal native conversation is:
 4. Consume `message.start`, `message.delta`, `message.interim`, `tool.start`, `approval.request`, `tool.complete`, `message.complete`, and `session.info` events as applicable.
 5. For a tool card, send `approval.respond {"session_id":"…","prompt_id":"…","execution_generation":1,"choice":"once"}` or `"deny"`.
 6. On reconnect, mint a new ticket and `session.resume` before sending or responding. Resume's `prompts` array restores cards even when their original events were missed.
+
+When a tool awaits approval, Mercury publishes `session.info` after registering the pending request. Stock Desktop uses that event to refresh `approval.pending` on a legacy socket and sends the selected choice through `approval.respond`.
 
 `session.events.since`, `session.resume` and `session.activate` take a JSON-RPC request ID. Resume can take a `last_sequence` (or `last_seen`) and `replay_epoch`. If replay ran before attachment on the same socket, resume also accepts the saved replay cutoff. The reply gives the current snapshot through `last_sequence`. When the new attachment has a catch-up tail, the reply also gives `replay_from_sequence`. Events after that cursor through the snapshot sequence follow with `replayed: true`, then ordinary live delivery continues. Clients applying the full snapshot advance their state directly to `last_sequence`. When the cursor cannot be replayed, the reply sets `snapshot_required: true`. Use its transcript and pending requests to reset local state, or resume with `omit_messages: false` to retrieve the full snapshot.
 
@@ -258,6 +264,10 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 `/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
 
 ## Persistence and limits
+
+A local owner binds its control socket before restoration. Discovery keeps that connection open within one 15-second startup budget shared by the direct and parent-profile routes. Commands to an attached owner retain their three-second control deadline.
+
+Startup scans the catalog, session settings and durable queue receipts on a blocking worker. The gateway admits eligible queues on its runtime after the scan. A damaged conversation is reported separately so other conversations can recover.
 
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
 

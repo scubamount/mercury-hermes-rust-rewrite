@@ -4,3 +4,4 @@ dist/
 .arcana/
 /docs/.ddocs/
 .DS_Store
+.standards/

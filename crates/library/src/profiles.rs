@@ -369,6 +369,32 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_profile_creates_publish_one_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let first = Library::open(root.path()).unwrap();
+        let second = Library::open(root.path()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let create = |library: &Library| {
+            start.wait();
+            library.create_profile("work")
+        };
+
+        let (a, b) = std::thread::scope(|scope| {
+            let contender = scope.spawn(|| create(&first));
+            let result = create(&second);
+            (contender.join().unwrap(), result)
+        });
+        let (profile, conflict) = match (a, b) {
+            (Ok(profile), Err(conflict)) | (Err(conflict), Ok(profile)) => (profile, conflict),
+            _ => panic!("Exactly one profile creation must succeed"),
+        };
+        assert_eq!(conflict.to_string(), "A profile with that name already exists");
+        assert_eq!(profile.path, first.profile_path("work").unwrap());
+        let names: Vec<_> = second.profiles().unwrap().into_iter().map(|profile| profile.name).collect();
+        assert_eq!(names, ["default", "work"]);
+    }
+
+    #[test]
     fn create_rename_soul_export_import_delete() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();

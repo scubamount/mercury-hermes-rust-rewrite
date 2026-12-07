@@ -167,38 +167,150 @@ fn voice_for(ingress: &Ingress, intent: &DeliveryIntent) -> Result<bool, Gateway
     })
 }
 
+/// Split on Unicode boundaries and keep code fenced in independently rendered messages.
 fn split(text: &str) -> Vec<String> {
-    fn add(out: &mut Vec<String>, part: &mut String, size: &mut usize, piece: &str, units: usize) {
-        if *size + units > MAX_TEXT {
-            out.push(std::mem::take(part));
-            *size = 0;
-        }
-        part.push_str(piece);
-        *size += units;
+    let mut pieces = Pieces::default();
+    for line in text.split_inclusive('\n') {
+        pieces.add_line(line);
     }
-    let mut out = Vec::new();
-    let mut part = String::new();
-    let mut size = 0;
-    for grapheme in text.graphemes(true) {
-        let units = grapheme.encode_utf16().count();
-        if units <= MAX_TEXT {
-            add(&mut out, &mut part, &mut size, grapheme, units);
-        } else {
-            for character in grapheme.chars() {
-                add(
-                    &mut out,
-                    &mut part,
-                    &mut size,
-                    character.encode_utf8(&mut [0; 4]),
-                    character.len_utf16(),
-                );
+    pieces.finish()
+}
+
+#[derive(Clone, Copy)]
+struct Fence<'a> {
+    opening: &'a str,
+    marker: &'a str,
+    reopening_units: usize,
+}
+
+impl<'a> Fence<'a> {
+    fn open(line: &'a str, marker: &'a str) -> Option<Self> {
+        let opening = line.trim_end();
+        let info = &opening.trim_start_matches(' ')[marker.len()..];
+        if marker.starts_with('`') && info.contains('`') {
+            return None;
+        }
+        let fence = Self { opening, marker, reopening_units: opening.encode_utf16().count() + 1 };
+        // A reopened block must have room for a Unicode scalar and the closing fence.
+        (fence.reopening_units + fence.closing_units() + 2 <= MAX_TEXT).then_some(fence)
+    }
+
+    fn closes(self, line: &str, marker: &str) -> bool {
+        marker.starts_with(self.marker) && line.trim_matches([' ', '\t']) == marker
+    }
+
+    fn closing_units(self) -> usize {
+        self.marker.len() + 1
+    }
+}
+
+#[derive(Default)]
+struct Pieces<'a> {
+    out: Vec<String>,
+    part: String,
+    size: usize,
+    fence: Option<Fence<'a>>,
+}
+
+impl<'a> Pieces<'a> {
+    fn add_line(&mut self, line: &'a str) {
+        let syntax = line.trim_end_matches(['\r', '\n']);
+        let marker = fence(syntax);
+        if let Some(open) = self.fence {
+            if marker.is_some_and(|marker| open.closes(syntax, marker)) {
+                let units = line.encode_utf16().count();
+                if self.size + units <= MAX_TEXT {
+                    self.append(line, units);
+                } else if open.reopening_units + units <= MAX_TEXT {
+                    self.break_piece();
+                    self.append(line, units);
+                } else {
+                    // An oversized closing line is split as ordinary input.
+                    self.fence = None;
+                    self.add_text(line);
+                }
+                self.fence = None;
+                return;
+            }
+        } else if let Some(open) = marker.and_then(|marker| Fence::open(syntax, marker)) {
+            let units = line.encode_utf16().count();
+            if units + open.closing_units() <= MAX_TEXT {
+                if self.size + units + open.closing_units() > MAX_TEXT {
+                    self.break_piece();
+                }
+                self.append(line, units);
+                self.fence = Some(open);
+                return;
+            }
+        }
+        self.add_text(line);
+    }
+
+    fn add_text(&mut self, text: &str) {
+        let reserve = self.fence.map_or(0, Fence::closing_units);
+        let reopening = self.fence.map_or(0, |open| open.reopening_units);
+        let available = MAX_TEXT - reopening - reserve;
+        for grapheme in text.graphemes(true) {
+            let units = grapheme.encode_utf16().count();
+            if units <= available {
+                self.add(grapheme, units, reserve);
+            } else {
+                for character in grapheme.chars() {
+                    self.add(
+                        character.encode_utf8(&mut [0; 4]),
+                        character.len_utf16(),
+                        reserve,
+                    );
+                }
             }
         }
     }
-    if !part.is_empty() {
-        out.push(part);
+
+    fn add(&mut self, text: &str, units: usize, reserve: usize) {
+        if self.size + units + reserve > MAX_TEXT {
+            self.break_piece();
+        }
+        self.append(text, units);
     }
-    out
+
+    fn append(&mut self, text: &str, units: usize) {
+        self.part.push_str(text);
+        self.size += units;
+    }
+
+    fn break_piece(&mut self) {
+        if let Some(open) = self.fence {
+            if !self.part.ends_with('\n') {
+                self.part.push('\n');
+            }
+            self.part.push_str(open.marker);
+        }
+        self.out.push(std::mem::take(&mut self.part));
+        self.size = 0;
+        if let Some(open) = self.fence {
+            self.part.push_str(open.opening);
+            self.part.push('\n');
+            self.size = open.reopening_units;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if !self.part.is_empty() {
+            self.out.push(self.part);
+        }
+        self.out
+    }
+}
+
+/// The run of three or more backticks or tildes that opens or closes a CommonMark fenced block.
+fn fence(line: &str) -> Option<&str> {
+    if line.starts_with("    ") {
+        return None;
+    }
+    let text = line.trim_start_matches(' ');
+    let mark = text.chars().next().filter(|mark| matches!(mark, '`' | '~'))?;
+    let length = text.chars().take_while(|character| *character == mark).count();
+    (length >= 3).then(|| &text[..length])
 }
 
 fn bounded(text: &str, units: usize) -> &str {
@@ -849,7 +961,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_code_block_split_across_pieces_stays_code_in_each() {
+        let text = format!("```python\n{}pattern = \"*src*\"\nprint(pattern)\n```\nDone *now*.", "# comment\n".repeat(399));
+        let pieces = split(&text);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|part| part.encode_utf16().count() <= MAX_TEXT));
+        assert!(pieces[0].ends_with("\n```"), "the first piece closes its block");
+        assert!(pieces[1].starts_with("```python\n"), "the second reopens it: {:?}", &pieces[1][..40]);
+        let second = crate::format::html(&pieces[1], false).unwrap();
+        assert!(second.contains("pattern = &quot;*src*&quot;"), "{second}");
+        assert!(second.contains("<i>now</i>"), "text after the block is still Markdown: {second}");
+        // Text with no code block is cut exactly as before.
+        let plain = "word ".repeat(1_000);
+        assert_eq!(split(&plain).concat(), plain);
+    }
+
+    #[test]
+    fn long_fence_openers_cannot_leave_oversized_messages() {
+        let ticks = "```";
+        let text = format!("{ticks}{}\n{}\n{ticks}\n", "x".repeat(MAX_TEXT), "body ".repeat(MAX_TEXT));
+        let pieces = split(&text);
+        assert!(pieces.iter().all(|part| part.encode_utf16().count() <= MAX_TEXT));
+        assert_eq!(pieces.concat(), text);
+    }
+
+    #[test]
+    fn a_fence_opening_line_is_not_cut_between_messages() {
+        let prefix = "x".repeat(MAX_TEXT - 3) + "\n";
+        let ticks = "```";
+        let fenced = format!("{ticks}text\nhello _literal_\n{ticks}");
+        let pieces = split(&format!("{prefix}{fenced}"));
+        assert_eq!(pieces, [prefix, fenced]);
+    }
+
+    #[test]
+    fn boundaries_leave_room_for_each_fence_and_keep_the_closing_line_whole() {
+        let opening = "```rust\n";
+        let closing = "```";
+        let prefix = "p".repeat(MAX_TEXT - opening.len() - closing.len() - 2) + "\n";
+        assert_eq!(
+            split(&format!("{prefix}{opening}code\n{closing}")),
+            [format!("{prefix}{opening}{closing}"), format!("{opening}code\n{closing}")],
+        );
+        let almost_fits = format!("p{prefix}");
+        let fenced = format!("{opening}code\n{closing}");
+        assert_eq!(split(&format!("{almost_fits}{fenced}")), [almost_fits, fenced]);
+
+        let body = "x".repeat(MAX_TEXT - opening.len() - closing.len() - 2) + "\n";
+        let exact = format!("{opening}{body}````");
+        assert_eq!(split(&exact), [exact]);
+        assert_eq!(
+            split(&format!("{opening}{body}````\nAfter")),
+            [format!("{opening}{body}{closing}"), format!("{opening}````\nAfter")],
+        );
+        let padded = format!("{closing}{}\n", " ".repeat(MAX_TEXT / 2));
+        assert_eq!(
+            split(&format!("{opening}{body}{padded}")),
+            [format!("{opening}{body}{closing}"), format!("{opening}{padded}")],
+        );
+        let padded_close = format!("{opening}{body}{closing}{}\nAfter", " ".repeat(MAX_TEXT));
+        let pieces = split(&padded_close);
+        assert_eq!(pieces.concat(), padded_close);
+        assert!(pieces.iter().all(|piece| piece.encode_utf16().count() <= MAX_TEXT));
+    }
+
+    #[test]
+    fn the_longest_reopened_fence_has_room_for_a_two_unit_scalar() {
+        let marker = "```";
+        let info = "x".repeat(MAX_TEXT - 2 * (marker.len() + 1) - '😀'.len_utf16());
+        let opening = format!("{marker}{info}\n");
+        assert_eq!(
+            split(&format!("{opening}😀😀")),
+            [format!("{opening}😀\n{marker}"), format!("{opening}😀")],
+        );
+        let oversized = format!("{marker}{info}x\n😀😀");
+        assert_eq!(split(&oversized), [oversized]);
+    }
+
+    #[test]
+    fn mismatched_and_indented_fences_keep_their_markdown_meaning() {
+        let opening = "   ````text\n";
+        let content = "x".repeat(MAX_TEXT);
+        for literal in ["~~~", "```", "```` more", "    ````", "````\u{a0}"] {
+            let text = format!("{opening}{literal}\n{content}\n````");
+            let pieces = split(&text);
+            assert_eq!(pieces.len(), 2, "{literal:?}");
+            assert!(pieces[0].ends_with("\n````"), "{literal:?}");
+            assert!(pieces[1].starts_with(opening), "{literal:?}");
+        }
+        let indented = format!("    ~~~text\n{content}");
+        assert_eq!(split(&indented).concat(), indented);
+
+        let opening = format!("~~~{}\n", "m".repeat(MAX_TEXT / 2));
+        let text = format!("{opening}{content}\n~~~~");
+        assert!(split(&text).iter().all(|piece| piece.starts_with(&opening)));
+        let padded_open = format!("~~~{}\n{content}", " ".repeat(MAX_TEXT));
+        let pieces = split(&padded_open);
+        assert_eq!(pieces.concat(), padded_open);
+        assert!(pieces.iter().all(|piece| piece.encode_utf16().count() <= MAX_TEXT));
+    }
+
+    #[test]
+    fn a_grapheme_that_cannot_fit_between_the_fences_splits_on_scalar_boundaries() {
+        let opening = "~~~text\n";
+        let grapheme = format!("a{}", "\u{301}".repeat(MAX_TEXT - opening.len() - 4));
+        let pieces = split(&format!("{opening}{grapheme}\n~~~"));
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].encode_utf16().count(), MAX_TEXT);
+        assert!(pieces[0].starts_with(&format!("{opening}a")));
+        assert_eq!(pieces[1], format!("{opening}\u{301}\n~~~"));
+    }
+
+    #[test]
     fn splits_at_unicode_boundaries_and_preserves_content() {
+        let exact = "x".repeat(MAX_TEXT);
+        assert_eq!(split(&format!("{exact}b")), [exact, "b".into()]);
         for unit in ["x", "🧑🏿‍🚀", "e\u{301}"] {
             let text = unit.repeat(4_353);
             let pieces = split(&text);

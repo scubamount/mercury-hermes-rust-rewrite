@@ -179,11 +179,56 @@ pub async fn compress_history_in(history: &mut History, config: Config, profile:
 pub async fn compress_history_with_group(
     history: &mut History, config: Config, profile: &Path, session: &Path, provider_group: Option<String>,
 ) -> Result<bool> {
+    let mut options = saved_native_options(&config, Some(profile));
+    options.provider_group = provider_group;
+    compress_history_with_options(history, config, profile, session, options).await
+}
+
+/// The saved native route for a Go endpoint, for callers that have no desktop options bag.
+fn saved_native_options(config: &Config, profile: Option<&Path>) -> crate::models::GenerationOptions {
+    let mut options = crate::models::GenerationOptions::default();
+    if config.kind.is_opencode_go()
+        && let Some(profile) = profile
+        && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&profile.join("providers"))
+            .and_then(|store| store.native_route_for_config(config))
+    {
+        options.fill_native_route(&route);
+    }
+    options
+}
+
+/// Summarize with the same native route, reasoning metadata and conversation identity as the
+/// chat that owns this history. Compaction must not silently fall back to Chat Completions or a
+/// different `x-opencode-session` just because it runs outside a turn.
+pub async fn compress_history_with_options(
+    history: &mut History, config: Config, profile: &Path, session: &Path,
+    mut options: crate::models::GenerationOptions,
+) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
-    let provider = open_utility_route(ProviderRoute::new(config, provider_group)).await?;
+    if options.api_protocol.is_none() {
+        let saved = saved_native_options(&config, Some(profile));
+        options.fill_native_route(&saved.native_route());
+    }
+    if options.session_id.is_empty() {
+        options.session_id = crate::opencode_conversation_session(profile, session);
+    }
+    let route = utility_route(config, options);
+    let provider = open_utility_route(route).await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
     compress(history, latest, &provider, budget, settings.redact_secrets, session).await
+}
+
+/// The provider, group and session a utility call inherits from the chat.
+fn utility_route(config: Config, mut options: models::GenerationOptions) -> ProviderRoute {
+    let native = options.native_route();
+    ProviderRoute {
+        config,
+        group: options.provider_group.take(),
+        native,
+        session_id: options.session_id,
+        ..Default::default()
+    }
 }
 
 /// One answer without tools, history or a saved conversation.
@@ -193,7 +238,10 @@ pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<
 
 /// One answer on the chosen provider group, without tools or conversation writes.
 pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
-    oneshot_on_route(ProviderRoute::new(config, provider_group), instructions, input)
+    let mut route = ProviderRoute::new(config, provider_group);
+    let saved = saved_native_options(&route.config, crate::Session::default_dir().ok().as_deref());
+    route.native = saved.native_route();
+    oneshot_on_route(route, instructions, input)
         .await
         .map(|(text, _)| text)
 }
@@ -203,9 +251,13 @@ pub async fn oneshot_with_options(
     config: Config,
     instructions: &str,
     input: &str,
-    options: models::GenerationOptions,
+    mut options: models::GenerationOptions,
     response_byte_limit: Option<usize>,
 ) -> Result<String> {
+    if options.api_protocol.is_none() {
+        let saved = saved_native_options(&config, crate::Session::default_dir().ok().as_deref());
+        options.fill_native_route(&saved.native_route());
+    }
     let resolved = Provider::resolve_config(config.clone()).await?;
     let provider = Provider::new_with_options(resolved, options)?
         .with_model_route().await?
@@ -236,7 +288,9 @@ async fn collect_oneshot(
 
 async fn open_utility_route(route: ProviderRoute) -> Result<Provider> {
     let resolved = Provider::resolve_config(route.config.clone()).await?;
-    let options = models::GenerationOptions { provider_group: route.group, ..Default::default() };
+    let mut options = models::GenerationOptions { provider_group: route.group, ..Default::default() };
+    options.fill_native_route(&route.native);
+    options.session_id = route.session_id;
     Ok(Provider::new_with_options(resolved, options)?
         .with_model_route().await?
         .override_wire(route.wire)?
@@ -457,6 +511,42 @@ mod tests {
     }
 
     #[test]
+    fn a_utility_route_keeps_the_provider_group_and_session() {
+        let route = utility_route(Config::default(), models::GenerationOptions {
+            provider_group: Some("team".into()),
+            session_id: "ses_fixture".into(),
+            ..Default::default()
+        });
+        assert_eq!(route.group.as_deref(), Some("team"));
+        assert_eq!(route.session_id, "ses_fixture");
+    }
+
+    #[tokio::test]
+    async fn a_utility_provider_keeps_the_provider_group() {
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            base_url: crate::provider::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        };
+        let provider = open_utility_route(ProviderRoute::new(config, Some("team".into()))).await.unwrap();
+        assert_eq!(provider.options().provider_group.as_deref(), Some("team"));
+    }
+
+    #[tokio::test]
+    async fn oneshot_with_group_reports_a_provider_failure() {
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            base_url: "http://127.0.0.1:1/proxy".into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        };
+        assert!(oneshot_with_group(config, "system", "input", None).await.is_err());
+    }
+
+    #[test]
     fn attachments_count_toward_the_retained_context_and_reach_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         let requirement = "important attachment detail ".repeat(4_500);
@@ -579,5 +669,107 @@ mod tests {
             assert!(is_overflow(&anyhow::anyhow!("{text}")), "{text}");
         }
         assert!(!is_overflow(&anyhow::anyhow!("Could not reach model provider")));
+    }
+
+    #[tokio::test]
+    async fn oneshot_honors_the_supplied_native_route_and_session() {
+        use axum::http::HeaderMap;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = seen.clone();
+        let app = Router::new().route("/openai/v1/responses", post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().unwrap().push((
+                    headers.get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned),
+                    headers.get("x-opencode-session").and_then(|value| value.to_str().ok()).map(str::to_owned),
+                ));
+                let events = [
+                    json!({"type":"response.output_text.delta","delta":"answer"}).to_string(),
+                    json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}).to_string(),
+                ];
+                Sse::new(futures_util::stream::iter(events.map(|data| Ok::<_, Infallible>(Event::default().data(data)))))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            cliproxyapi: None,
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "gpt-6-luna".into(),
+            api_key: "go-fixture-key".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let text = oneshot_with_options(config, "Answer briefly.", "hello", crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            session_id: "ses_fixture".into(),
+            ..Default::default()
+        }, None).await.unwrap();
+        assert_eq!(text, "answer");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.as_deref(), Some("Bearer go-fixture-key"));
+        assert_eq!(seen[0].1.as_deref(), Some("ses_fixture"));
+        drop(seen);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn compaction_sends_the_same_conversation_session_as_the_chat() {
+        use axum::http::HeaderMap;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let directory = root.path().join("conversation");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let session = crate::Session::open_for_profile(&directory, None, &profile).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = seen.clone();
+        let app = Router::new().route("/openai/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().unwrap().push((
+                    body["input"].to_string(),
+                    headers.get("x-opencode-session").and_then(|value| value.to_str().ok()).map(str::to_owned),
+                ));
+                let events = [
+                    json!({"type":"response.output_text.delta","delta":"summary"}).to_string(),
+                    json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"summary"}]}]}}).to_string(),
+                ];
+                Sse::new(futures_util::stream::iter(events.map(|data| Ok::<_, Infallible>(Event::default().data(data)))))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            cliproxyapi: None,
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "m".into(),
+            api_key: "go-fixture-key".into(),
+        };
+        // The public helper has no options bag: it must recover this saved route.
+        let store = crate::credentials::EndpointStore::open(&profile.join("providers")).unwrap();
+        let saved = store.save(None, "Go", &config).unwrap();
+        store.set_route(&saved.id, Some(&crate::models::NativeRoute {
+            protocol: Some("responses".into()),
+            ..Default::default()
+        })).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut history = History::default();
+        for n in 0..6 {
+            history.turns.push(turn(&format!("question {n} {}", "x".repeat(4_000)), "answer"));
+        }
+        history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
+        assert!(compress_history_with_group(&mut history, config, &profile, &directory, None).await.unwrap());
+
+        let expected = session.opencode_session_id();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the summarizer was called");
+        assert!(seen.iter().all(|(_, session)| session.as_deref() == Some(expected.as_str())),
+            "compaction must reuse the chat's x-opencode-session");
+        assert_ne!(expected, crate::opencode_conversation_session(&profile, &root.path().join("another-conversation")));
+        drop(seen);
+        server.abort();
     }
 }

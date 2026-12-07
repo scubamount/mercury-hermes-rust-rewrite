@@ -274,10 +274,13 @@ impl Library {
                             private_directory(&queue)?;
                             atomic_json(&queue.join("queued-receipts.json"), &waiting)?;
                         }
-                        // When each turn was sent is all that is kept of the receipts.
-                        let times: serde_json::Map<_, _> = receipts.iter()
-                            .filter_map(|receipt| Some((receipt["turn_index"].as_u64()?.to_string(), receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?.into())))
-                            .collect();
+                        // When each turn was sent is all that is kept of the receipts. A chat that was
+                        // itself restored keeps its times in `restored_times`, with no receipts for
+                        // them, so those carry over too, under any newer receipt's time.
+                        let mut times: serde_json::Map<_, _> = authority.as_ref()
+                            .and_then(|authority| authority["restored_times"].as_object()).cloned().unwrap_or_default();
+                        times.extend(receipts.iter()
+                            .filter_map(|receipt| Some((receipt["turn_index"].as_u64()?.to_string(), receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?.into()))));
                         if !times.is_empty() && let Some(record) = saved.as_object_mut() {
                             record.insert("authority".into(), serde_json::json!({"version":1,"generation":0,"receipts":[],"restored_times":times}));
                         }
@@ -741,11 +744,14 @@ mod tests {
             "attachments":[file],"model":"test","options":{},"sequence":1,"generation":0,"status":status,"outcome":null,"result":null,
             "turn_index":turn,"admitted_ns":ns});
         let mut history = History::default();
-        history.turns.push(hermes_engine::Turn { prompt: "sent".into(), context: String::new(), attachments: vec![], model: "test".into(),
-            entries: vec![], status: hermes_engine::Status::Complete });
+        let turn = |prompt: &str| hermes_engine::Turn { prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
+            entries: vec![], status: hermes_engine::Status::Complete };
+        history.turns.extend([turn("sent"), turn("send time unavailable")]);
         let mut saved = serde_json::to_value(&history).unwrap();
         saved["authority"] = serde_json::json!({"version":1,"generation":0,"receipts":[
-            receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000), receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
+            receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000),
+            receipt("unknown-time", "terminal", Some(1), 0),
+            receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
         hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
         chat
     }
@@ -769,6 +775,24 @@ mod tests {
         let authority = authority.unwrap();
         assert_eq!(authority["receipts"], serde_json::json!([]), "nothing is admitted to this gateway");
         assert_eq!(authority["restored_times"], serde_json::json!({"0":1_700_000_000_000_000_000_i64}));
+    }
+
+    #[test]
+    fn a_restored_chat_keeps_its_send_times_through_another_backup_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        queued_chat(&source);
+        let mut library = source;
+        for hop in ["first", "second"] {
+            let archive = dir.path().join(format!("{hop}.json"));
+            library.export_native_backup(&archive).unwrap();
+            let target = Library::open(dir.path().join(hop)).unwrap();
+            target.import_native_backup(&inspect_native_backup(&archive).unwrap()).unwrap();
+            let chat = target.sessions(None).unwrap().pop().unwrap();
+            let (_, authority) = hermes_engine::read_conversation(&chat.directory).unwrap();
+            assert_eq!(authority.unwrap()["restored_times"], serde_json::json!({"0":1_700_000_000_000_000_000_i64}), "after the {hop} restore");
+            library = target;
+        }
     }
 
     #[test]

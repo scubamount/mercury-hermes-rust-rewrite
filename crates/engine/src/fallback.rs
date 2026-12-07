@@ -135,6 +135,27 @@ fn configure_selection(config: &mut Config, group: Option<String>, base_url: Opt
     Ok(())
 }
 
+fn fallback_options(
+    base: &GenerationOptions,
+    group: Option<String>,
+    native: &crate::models::NativeRoute,
+    proxy: bool,
+) -> GenerationOptions {
+    let mut options = GenerationOptions {
+        provider_group: group,
+        max_output_tokens: base.max_output_tokens,
+        reasoning_effort: proxy
+            .then(|| base.reasoning_effort.clone())
+            .flatten(),
+        session_id: base.session_id.clone(),
+        ..Default::default()
+    };
+    if !proxy {
+        options.fill_native_route(native);
+    }
+    options
+}
+
 pub(crate) struct Chain {
     primary: Config,
     options: GenerationOptions,
@@ -167,11 +188,13 @@ impl Chain {
             let Ok(target) = InferenceTarget::parse(&route.provider) else {
                 continue;
             };
-            let chat = ProviderRoute::new(self.primary.clone(), self.options.provider_group.clone());
+            let chat = ProviderRoute::new(self.primary.clone(), self.options.provider_group.clone())
+                .with_native(self.options.native_route())
+                .with_session(self.options.session_id.clone());
             let Ok(resolved) = target.resolve(profile, Some(&chat), Some(&route.model)) else {
                 continue;
             };
-            let (mut config, named_group) = (resolved.config, resolved.group);
+            let (mut config, named_group, native) = (resolved.config, resolved.group, resolved.native);
             let proxy = config.kind == ProviderKind::CliProxyApi;
             if !proxy && (route.api_mode.is_some() || route.provider_group.is_some() || route.base_url.is_some()) {
                 continue;
@@ -180,14 +203,7 @@ impl Chain {
             if proxy && configure_selection(&mut config, group.clone(), route.base_url).is_err() {
                 continue;
             }
-            let options = GenerationOptions {
-                provider_group: group,
-                max_output_tokens: self.options.max_output_tokens,
-                reasoning_effort: proxy
-                    .then(|| self.options.reasoning_effort.clone())
-                    .flatten(),
-                ..Default::default()
-            };
+            let options = fallback_options(&self.options, group, &native, proxy);
             let Ok(resolved) = Provider::resolve_config(config.clone()).await else {
                 continue;
             };
@@ -233,6 +249,32 @@ mod route_selection_tests {
         let mut entries = COOLDOWNS.lock().unwrap();
         entries.remove(&live);
         entries.remove(&expired);
+    }
+
+    #[test]
+    fn fallback_options_keep_the_session_and_only_fill_native_routes_for_direct_providers() {
+        let base = GenerationOptions {
+            session_id: "ses_fallback".into(),
+            max_output_tokens: Some(321),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let native = crate::models::NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://native.example/v1".into()),
+            ..Default::default()
+        };
+        let proxy = fallback_options(&base, Some("team".into()), &native, true);
+        assert_eq!(proxy.session_id, "ses_fallback");
+        assert_eq!(proxy.provider_group.as_deref(), Some("team"));
+        assert_eq!(proxy.max_output_tokens, Some(321));
+        assert_eq!(proxy.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(proxy.api_protocol, None);
+        let direct = fallback_options(&base, None, &native, false);
+        assert_eq!(direct.session_id, "ses_fallback");
+        assert_eq!(direct.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(direct.api_base_url.as_deref(), Some("https://native.example/v1"));
+        assert_eq!(direct.reasoning_effort, None);
     }
 
     #[test]

@@ -38,6 +38,8 @@ The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, m
 - Reopening a chat loads saved native admissions and turn history. A retry of a completed submission can return the original admission ID and terminal receipt. If the gateway can no longer prove the outcome of an in-flight admission, it marks it `unknown` and holds queued work. The attached native client can settle it using the admission and execution generation after checking any external effects. [Recovery procedure](local-runtime.md#recover-a-chat-without-resending)
 - Catalog and conversation writers have distinct locks. A busy conversation can return `session_busy` if another process still holds its exclusive conversation lock. [The restart test](../crates/gateway/tests/websocket.rs) exercises these client-facing contracts. Look for `native_turn_survives_reconnect_approval_and_restart_with_rust_history`.
 
+The engine reads `skills.index_desc_limit` from the active profile’s `config.yaml` when listing skills or checking a new description. The default is 60 characters and the maximum is 1024. Full skill reads preserve the original description. Existing descriptions remain usable after the setting changes.
+
 ## Dependency direction
 
 - The desktop and the gateway bundler assemble features. The bundler registers the stock adapters in [bundled.rs](../crates/gateway/src/bundled.rs). The core target starts at [lib.rs](../crates/gateway/src/lib.rs), although its manifest lives in [gateway/core](../crates/gateway/core/Cargo.toml).

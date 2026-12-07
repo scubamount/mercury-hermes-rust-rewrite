@@ -42,6 +42,7 @@ windows = { version = "0.62.2", features = ["Win32_System_Threading", "Win32_Sto
 
 [dev-dependencies]
 axum = "0.8"
+hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["apple-native"] }

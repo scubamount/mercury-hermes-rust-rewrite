@@ -30,8 +30,9 @@ pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
 pub use context::{
-    compress_history, compress_history_in, compress_history_with_group, endpoint_window,
-    oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options, window_for as context_window,
+    compress_history, compress_history_in, compress_history_with_group, compress_history_with_options,
+    endpoint_window, oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options,
+    window_for as context_window,
 };
 pub mod settings;
 mod privacy;
@@ -62,7 +63,7 @@ pub mod petgen;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI, OPENCODE_GO};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
@@ -192,12 +193,56 @@ fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Re
     Ok(())
 }
 
+fn needs_saved_native_route(options: &models::GenerationOptions, config: &Config) -> bool {
+    options.api_protocol.is_none() && config.kind.is_opencode_go()
+}
+
 fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
     inference::ProviderRoute::new(
         provider.turn_config(),
         provider.options().provider_group.clone(),
     )
     .with_wire(provider.wire())
+    .with_native(provider.options().native_route())
+    .with_session(provider.options().session_id.clone())
+}
+
+#[cfg(test)]
+mod provider_route_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_go_route_without_a_protocol_recovers_the_saved_route() {
+        let go = Config { kind: ProviderKind::OpenCodeGo, ..Default::default() };
+        assert!(needs_saved_native_route(&models::GenerationOptions::default(), &go));
+        assert!(!needs_saved_native_route(&models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }, &go));
+        assert!(!needs_saved_native_route(&models::GenerationOptions::default(), &Config::default()));
+    }
+
+    #[test]
+    fn the_active_provider_route_keeps_the_selected_route() {
+        let provider = Provider::new_with_options(Config {
+            kind: ProviderKind::OpenCodeGo,
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        }, models::GenerationOptions {
+            provider_group: Some("team".into()),
+            api_protocol: Some("responses".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            session_id: "ses_fixture".into(),
+            ..Default::default()
+        }).unwrap();
+        let route = active_provider_route(&provider);
+        assert_eq!(route.group.as_deref(), Some("team"));
+        assert_eq!(route.native.protocol.as_deref(), Some("responses"));
+        assert_eq!(route.native.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(route.session_id, "ses_fixture");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,6 +260,23 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
+}
+
+/// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
+/// and delegated work use this same value as the chat that spawned them.
+pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Path) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(profile_root.to_string_lossy().as_bytes());
+    digest.update(&[0]);
+    digest.update(directory.to_string_lossy().as_bytes());
+    let bytes = digest.finish();
+    let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
+    id.push_str("ses_");
+    for byte in bytes.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
 }
 
 impl Session {
@@ -341,6 +403,13 @@ impl Session {
     }
     pub fn history(&self) -> &History { &self.history }
 
+    /// OpenCode Go's `x-opencode-session`, stable for this conversation. It hashes the profile
+    /// root and conversation directory, so compaction cannot change it and delegated children
+    /// inherit the parent's value through `GenerationOptions`.
+    pub fn opencode_session_id(&self) -> String {
+        opencode_conversation_session(&self.profile_root, &self.directory)
+    }
+
     /// The actual conversational route attempted most recently in this turn.
     pub fn effective_route(&self) -> Option<&inference::ModelIdentity> {
         self.effective_route.as_ref()
@@ -405,6 +474,21 @@ impl Session {
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         self.effective_route = None;
         let python_memory = self.python_memory.take();
+        let mut options = options;
+        if options.session_id.is_empty() {
+            options.session_id = self.opencode_session_id();
+        }
+        // A direct engine caller may supply only a Go endpoint and model. Recover the saved
+        // native route so the base chat path does not silently use Chat Completions.
+        if needs_saved_native_route(&options, &config) {
+            let root = self.profile_root.join("providers");
+            if root.is_dir()
+                && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
+                    .and_then(|store| store.native_route_for_config(&config))
+            {
+                options.fill_native_route(&route);
+            }
+        }
         options.validate()?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
@@ -1378,7 +1462,16 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
         return managed_skill_tool::read(profile, args);
     }
     let value = skill_catalog::merge(profile, name, args, local)?;
-    managed_skill_tool::merge(profile, name, args, value)
+    let mut value = managed_skill_tool::merge(profile, name, args, value)?;
+    if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
+        let limit = managed_skills::description_limit(profile);
+        for row in rows {
+            if let Some(description) = row["description"].as_str() {
+                row["description"] = managed_skills::clip_description(description, limit).into();
+            }
+        }
+    }
+    Ok(value)
 }
 
 // Usage reflects successful content reads, never task outcomes. Do not expose

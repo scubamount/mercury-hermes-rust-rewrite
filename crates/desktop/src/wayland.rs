@@ -1,4 +1,4 @@
-//! Desktop workarounds for KWin's text-input and NVIDIA presentation paths.
+//! Desktop workarounds for KWin's text-input path.
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
     text::highlighter::PlainText,
@@ -151,55 +151,6 @@ impl<M: Clone> Widget<M, Theme, Renderer> for DirectInput<'_, M> {
     }
 }
 
-#[cfg(any(target_os = "linux", all(unix, test)))]
-fn nvidia_primary(drm: &std::path::Path) -> bool {
-    std::fs::read_dir(drm)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let name = entry.file_name();
-            let Some(number) = name.to_str().and_then(|name| name.strip_prefix("card")) else {
-                return false;
-            };
-            if number.parse::<u32>().is_err() {
-                return false;
-            }
-            let device = entry.path().join("device");
-            std::fs::read_to_string(device.join("boot_vga")).is_ok_and(|v| v.trim() == "1")
-                && std::fs::read_link(device.join("driver"))
-                    .is_ok_and(|path| path.ends_with("nvidia"))
-        })
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn configure_renderer() {
-    if !plasma_wayland()
-        || [
-            "ICED_BACKEND",
-            "WGPU_BACKEND",
-            "WGPU_POWER_PREF",
-            "ICED_PRESENT_MODE",
-        ]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some())
-        || !nvidia_primary(std::path::Path::new("/sys/class/drm"))
-    {
-        return;
-    }
-    // Iced reads the renderer from the environment. Re-exec once with the
-    // built-in software backend, without mutating a running process's environment.
-    use std::os::unix::process::CommandExt;
-    let error = match std::env::current_exe() {
-        Ok(exe) => std::process::Command::new(exe)
-            .args(std::env::args_os().skip(1))
-            .env("ICED_BACKEND", "tiny-skia")
-            .exec(),
-        Err(error) => error,
-    };
-    eprintln!("Could not select the software renderer: {error}");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,18 +244,5 @@ mod tests {
                 .downcast_ref::<text_editor::State<PlainText>>()
                 .is_focused()
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_the_primary_nvidia_drm_device_selects_software_presentation() {
-        let root = tempfile::tempdir().unwrap();
-        let device = root.path().join("card1/device");
-        std::fs::create_dir_all(&device).unwrap();
-        std::os::unix::fs::symlink("/drivers/nvidia", device.join("driver")).unwrap();
-        std::fs::write(device.join("boot_vga"), "0\n").unwrap();
-        assert!(!nvidia_primary(root.path()));
-        std::fs::write(device.join("boot_vga"), "1\n").unwrap();
-        assert!(nvidia_primary(root.path()));
     }
 }

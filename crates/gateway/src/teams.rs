@@ -1069,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 141);
+        assert_eq!(methods.len(), 143);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
@@ -1080,6 +1080,7 @@ mod tests {
             assert!(actions::classify(method, &params).is_ok(), "{method}");
         }
         for method in [
+            "onboarding.state",
             "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list",
             "skill.review.reject",
         ] {

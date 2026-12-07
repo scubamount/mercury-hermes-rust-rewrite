@@ -1727,6 +1727,42 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
 }
 
 #[tokio::test]
+async fn legacy_desktop_reads_readiness_before_opening_a_session() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut desktop = Client::legacy(&gateway).await;
+
+    let setup = desktop.ok("setup.status", json!({})).await;
+    assert_eq!(setup["provider_configured"], true);
+    assert_eq!(setup["ready"], true);
+
+    let runtime = desktop.ok("setup.runtime_check", json!({})).await;
+    assert_eq!(runtime["ok"], true);
+    assert_eq!(runtime["model"], "fixture-model");
+    assert_eq!(
+        desktop
+            .ok("onboarding.state", json!({"assume_fresh":true}))
+            .await,
+        json!({"run":false,"eligible":false})
+    );
+
+    let wrong_profile = desktop.call("setup.status", json!({"profile":"another"})).await;
+    assert_eq!(
+        wrong_profile["error"]["data"]["reason"],
+        "unsupported_profile"
+    );
+    let profile_config = desktop.call("config.show", json!({})).await;
+    assert_eq!(
+        profile_config["error"]["data"]["reason"],
+        "unsupported_control"
+    );
+
+    desktop.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -1941,6 +1977,46 @@ async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_oper
         .unwrap();
     let history: Value = saved_json(&summaries[0].directory);
     assert_eq!(history["turns"][1]["status"]["state"], "interrupted");
+}
+
+#[tokio::test]
+async fn legacy_desktop_refreshes_and_answers_live_tool_approval() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut desktop = Client::legacy(&gateway).await;
+    let session = desktop.ok("session.create", json!({"source":"gui"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    desktop
+        .ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"}))
+        .await;
+
+    let approval = desktop.event("approval.request").await;
+    let approval_seq = approval["seq"].as_u64().unwrap();
+    loop {
+        let info = desktop.event("session.info").await;
+        if info["seq"].as_u64().unwrap() > approval_seq {
+            assert_eq!(info["session_id"], sid);
+            break;
+        }
+    }
+
+    let pending = desktop.ok("approval.pending", json!({"session_id":sid})).await;
+    let request_id = approval["payload"]["request_id"].as_str().unwrap();
+    assert_eq!(pending["approvals"][0]["request_id"], request_id);
+    assert_eq!(
+        desktop
+            .ok("approval.respond", json!({"session_id":sid,"request_id":request_id,"choice":"once"}))
+            .await["resolved"],
+        1
+    );
+    let tool = desktop.event("tool.complete").await;
+    assert!(tool["payload"]["result"]["utc"].is_string());
+    let complete = desktop.event("message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete");
+
+    desktop.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ edition = "2024"
 version = "0.2.0"
 
 [workspace.dependencies]
-reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "0e554a5879c65ed90529bb162b073882e7e760bb" }
+reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1c638ed81fa255092cbac890157a6a917a16b604" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 async-channel = "2"
@@ -18,6 +18,12 @@ tokio-util = "0.7"
 [profile.dev]
 debug = 0
 incremental = false
+
+# Mutation testing (CI's "Changed code is tested"): rebuilds one crate per mutant, so keep
+# incremental compilation on there even though plain dev builds turn it off.
+[profile.mutants]
+inherits = "dev"
+incremental = true
 
 [profile.release]
 strip = true
@@ -35,3 +41,5 @@ davey = { path = "vendor/davey" }
 openmls_basic_credential = { path = "vendor/openmls-basic-credential" }
 openmls_rust_crypto = { path = "vendor/openmls-rust-crypto" }
 songbird = { path = "vendor/songbird" }
+# Iced software renderer fixes for partial redraws. See vendor/ICED-SOFTWARE-RENDERER-PATCHES.md.
+iced_tiny_skia = { path = "vendor/iced-tiny-skia" }

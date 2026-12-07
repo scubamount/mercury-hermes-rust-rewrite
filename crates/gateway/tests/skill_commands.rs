@@ -81,6 +81,7 @@ fn respond(req: Value, captured: Arc<Mutex<Vec<Value>>>) -> Response {
             "draft should use only system and scoped source"
         );
         assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"].as_str().unwrap().contains("within 84 characters"));
         assert_eq!(messages[1]["role"], "user");
         assert!(
             req["tools"].is_null() || req["tools"].as_array().is_some_and(Vec::is_empty),
@@ -249,6 +250,7 @@ async fn turn(
 async fn private_commands_stage_review_without_changing_transcript_and_replay() {
     let provider = Provider::start().await;
     let home = TempDir::new().unwrap();
+    std::fs::write(home.path().join("config.yaml"), "skills:\n  index_desc_limit: 84\n").unwrap();
     std::fs::write(home.path().join("source.txt"), "fixture selected source").unwrap();
     std::fs::write(home.path().join("binary.dat"), b"contents\0here").unwrap();
     std::fs::write(home.path().join("large.txt"), vec![b'x'; 410 * 1024]).unwrap();

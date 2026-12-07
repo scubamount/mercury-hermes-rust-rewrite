@@ -311,7 +311,7 @@ impl Factory {
             error
         })?;
         Bridge::launch(&script).map(Arc::new).map_err(|error| {
-            lock(&self.status)["bridge"] = json!("node_runtime_unavailable");
+            lock(&self.status)["bridge"] = json!("bun_runtime_unavailable");
             error
         })
     }

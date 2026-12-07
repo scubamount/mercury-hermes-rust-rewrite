@@ -3,7 +3,7 @@ use super::{Message, connections};
 use hermes_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
 use hermes_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
 use iced::{Task, futures::SinkExt};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
@@ -278,6 +278,38 @@ impl Connection {
         }
         Err("Session settings changed in another client; retry your selection".into())
     }
+    /// Apply only the chosen fields to the gateway's current settings. A fenced retry
+    /// rereads those settings so it preserves edits made to other fields in another window.
+    pub async fn configure_remote_options(
+        &self, sid: &str, changes: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let _configuration = self.configuration.lock().await;
+        for _ in 0..3 {
+            let mut snapshot = self.resume(sid, false).await?;
+            let current = &snapshot["info"]["generation_options"];
+            let mut desired = current.clone();
+            desired.as_object_mut().ok_or("The gateway did not provide generation options")?.extend(changes.clone());
+            if *current == desired {
+                return Ok(snapshot);
+            }
+            let mutation = json!({
+                "session_id":sid, "operation":"model",
+                "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
+                "request_id":uuid::Uuid::new_v4().to_string(),
+                "expected_revision":snapshot["revision"],
+                "expected_generation":snapshot["execution_generation"],
+            });
+            match self.client.request("session.mutate", mutation).await {
+                Ok(_) => {
+                    snapshot["info"]["generation_options"] = desired;
+                    return Ok(snapshot);
+                }
+                Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
+                Err(error) => return Err(format!("Could not apply chat settings: {error}")),
+            }
+        }
+        Err("Session settings changed in another client; retry your selection".into())
+    }
     pub async fn configure_session(
         &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
     ) -> Result<Value, String> {
@@ -335,6 +367,7 @@ impl Connection {
         sid: String,
         epoch: u64,
         detach: CancellationToken,
+        mode: tokio::sync::watch::Receiver<super::stream_pacing::Mode>,
     ) -> Task<Message> {
         let stream = iced::stream::channel::<Update>(64, async move |mut out| {
             let mut delay = 250;
@@ -375,7 +408,9 @@ impl Connection {
                                     if !gap
                                         && matches!(
                                             kind,
-                                            "message.delta"
+                                            "message.start"
+                                                | "message.delta"
+                                                | "message.correction"
                                                 | "message.complete"
                                                 | "error"
                                                 | "message.error"
@@ -441,7 +476,7 @@ impl Connection {
                 delay = (delay * 2).min(5000);
             }
         });
-        Task::run(stream, move |update| Message::Gateway(epoch, update))
+        Task::run(super::stream_pacing::paced(stream, mode), move |update| Message::Gateway(epoch, update))
     }
 }
 
@@ -449,6 +484,7 @@ impl Connection {
 pub(super) enum Update {
     Snapshot(Value),
     Event(Value),
+    Deltas(Vec<Value>),
     Offline(String),
     PolicyChanged,
     AccessWithdrawn,
@@ -504,7 +540,7 @@ pub fn remote_summary(
         bot: None,
         source: hermes_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
-        pinned: false,
+        pinned: row["pinned"].as_bool().unwrap_or(false),
         member_readable: None,
         roster_audience: row.get("roster_audience").and_then(|value|serde_json::from_value(value.clone()).ok()),
     })
@@ -525,13 +561,14 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
     for row in rows {
+        let hidden = row["display_kind"] == "hidden";
         let text = row["text"]
             .as_str()
             .or_else(|| row["content"].as_str())
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") => history.turns.push(Turn {
+            Some("user") if !hidden => history.turns.push(Turn {
                 context: String::new(),
                 attachments: vec![],
                 prompt: text,
@@ -541,7 +578,19 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             }),
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
-                    let calls = row["tool_calls"]
+                    let metadata = &row["display_metadata"];
+                    let parsed = metadata
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                    let interrupted = parsed.as_ref().unwrap_or(metadata)["interrupted"] == true;
+                    if interrupted {
+                        turn.status = Status::Interrupted;
+                    }
+                    if hidden {
+                        continue;
+                    }
+
+                    let calls: Vec<_> = row["tool_calls"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -554,10 +603,15 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                                 .into(),
                         })
                         .collect();
+                    // Model-only rows can precede a continuation. The visible reply has gone on
+                    // only after the gateway stores more assistant text or a new tool call.
+                    if !interrupted && (!text.trim().is_empty() || !calls.is_empty()) {
+                        turn.status = Status::Complete;
+                    }
                     turn.entries.push(Entry::Assistant { continuation: None, text, calls });
                 }
             }
-            Some("tool") => {
+            Some("tool") if !hidden => {
                 if let Some(turn) = history.turns.last_mut() {
                     turn.entries.push(Entry::Tool {
                         content: None,
@@ -581,6 +635,12 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     Ok(history)
 }
 
+/// The turn a frame belongs to. Gateways older than the execution generation omit it, so a frame
+/// without one belongs to the turn the chat is already on.
+pub(super) fn frame_generation(frame: &Value, current: u64) -> u64 {
+    frame["execution_generation"].as_u64().unwrap_or(current)
+}
+
 pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
     Some(match payload["status"].as_str()? {
         "complete" | "completed" => Status::Complete,
@@ -599,6 +659,48 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
+        let stop = json!({"role":"assistant","display_kind":"hidden","display_metadata":r#"{"interrupted":true}"#});
+        let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop];
+        let project = |rows: &[Value]| history(&json!({"messages":rows})).unwrap();
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.push(json!({"role":"user","display_kind":"hidden","content":"Background heartbeat"}));
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.push(json!({"role":"user","display_kind":"hidden","content":"Continue where you left off."}));
+        rows.push(json!({"role":"assistant","content":"  "}));
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.pop();
+
+        let tool_start = json!({"role":"assistant","tool_calls":[{
+            "id":"lookup","function":{"name":"search","arguments":"{}"}
+        }]});
+        rows.push(tool_start);
+        assert_eq!(project(&rows).turns[0].status, Status::Complete);
+        rows.pop();
+
+        rows.push(json!({"role":"assistant","content":"Answer"}));
+        let continued = project(&rows);
+        assert_eq!(continued.turns.len(), 1);
+        assert_eq!(continued.turns[0].entries.len(), 2);
+        assert_eq!(continued.turns[0].status, Status::Complete);
+        rows.push(json!({"role":"assistant","content":"Stopped midway","display_metadata":{"interrupted":true}}));
+        rows.push(json!({"role":"tool","display_kind":"hidden","content":"Internal result"}));
+        rows.push(json!({"role":"user","content":"Next question"}));
+        let stopped = project(&rows);
+        assert_eq!(stopped.turns[0].status, Status::Interrupted);
+        assert_eq!(stopped.turns[0].entries.len(), 3);
+        assert_eq!(stopped.turns[1].prompt, "Next question");
+    }
+
+    #[test]
+    fn a_remote_row_keeps_the_gateway_pin() {
+        let root = tempfile::tempdir().unwrap();
+        let row = |pinned| remote_summary(root.path(), "view", &json!({"id":"a","pinned":pinned})).unwrap().pinned;
+        assert!(row(json!(true)));
+        assert!(!row(json!(false)));
+        assert!(!remote_summary(root.path(), "view", &json!({"id":"a"})).unwrap().pinned, "an older gateway sends no flag");
+    }
     #[tokio::test]
     async fn two_gateway_connections_remain_independent() {
         use axum::{Router, Json, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, http::HeaderMap, routing::{get, post}};
@@ -631,6 +733,75 @@ mod tests {
         assert!(a.is_open() && b.is_open());
         assert_eq!(a.request("session.list", json!({})).await.unwrap()["gateway"], "first");
         a.close(); b.close();
+    }
+
+    #[tokio::test]
+    async fn remote_settings_retry_fences_and_return_other_errors_without_retrying() {
+        use axum::{Json, Router, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        type Requests = Arc<std::sync::Mutex<Vec<Value>>>;
+        let requests: Requests = Arc::default();
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"settings-fixture"})) }))
+            .route("/api/ws", get(|State(requests): State<Requests>, ws: WebSocketUpgrade| async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let method = request["method"].as_str().unwrap();
+                        let sid = &request["params"]["session_id"];
+                        let attempt = {
+                            let mut seen = requests.lock().unwrap();
+                            seen.push(request.clone());
+                            seen.iter().filter(|call| call["method"] == method && call["params"]["session_id"] == *sid).count()
+                        };
+                        let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
+                        let conflict = match (method, sid.as_str(), attempt) {
+                            ("session.resume", _, attempt) => {
+                                reply["result"] = json!({"revision":attempt,"execution_generation":attempt+10,
+                                    "info":{"model":"gateway-model","generation_options":{"temperature":attempt as f64/10.0,"provider_group":"xai"}}});
+                                None
+                            }
+                            ("session.mutate", Some("chat"), 1) => Some("revision_conflict"),
+                            ("session.mutate", Some("chat"), 2) => Some("stale_generation"),
+                            ("session.mutate", Some("busy"), _) => Some("session_busy"),
+                            _ => {
+                                reply["result"] = json!({});
+                                None
+                            }
+                        };
+                        if let Some(reason) = conflict {
+                            reply["error"] = json!({"code":-32000, "message":reason, "data":{"reason":reason}});
+                        }
+                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                    }
+                })
+            })).with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let connection = Connection::new(root.path().into(), Route::Remote {
+            origin, token: "fixture".into(), binding: "test".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+        connection.connect().await.unwrap();
+
+        let edits = json!({"max_output_tokens":72}).as_object().unwrap().clone();
+        let current = connection.configure_remote_options("chat", &edits).await.unwrap();
+        let error = connection.configure_remote_options("busy", &edits).await.unwrap_err();
+        assert!(error.contains("session_busy"), "{error}");
+        let seen = requests.lock().unwrap();
+        let edits: Vec<_> = seen.iter().filter(|call| call["method"] == "session.mutate").map(|call| &call["params"]).collect();
+        assert_eq!(edits.len(), 4);
+        for (revision, edit) in (1..=3).zip(&edits) {
+            assert_eq!(edit["expected_revision"], revision);
+            assert_eq!(edit["expected_generation"], revision + 10);
+            assert_eq!(edit["payload"]["model"], "gateway-model");
+            assert_eq!(edit["payload"]["generation_options"], json!({"max_output_tokens":72, "temperature":f64::from(revision)/10.0, "provider_group":"xai"}));
+        }
+        assert_eq!(edits[3]["session_id"], "busy");
+        assert_eq!(current["info"]["generation_options"], edits[2]["payload"]["generation_options"]);
+        drop(seen);
+        connection.close();
+        server.abort();
     }
 
     #[test]

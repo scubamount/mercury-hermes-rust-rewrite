@@ -644,8 +644,15 @@ const BRIDGE: &str = include_str!("../assets/python_plugin_bridge.py");
 
 /// hermes-python-host, next to the running executable (Hermes.app/Contents/MacOS, the Linux
 /// bin directory, the Windows install folder); for tests, the profile directory above the
-/// test binary (target/debug/deps/, or target/debug/build/<crate>/<hash>/out/).
+/// test binary (target/debug/deps/, or target/debug/build/<crate>/<hash>/out/). An explicit
+/// `HERMES_PYTHON_HOST` wins, so a test copy can point at the workspace's built host.
 pub fn python_host() -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("HERMES_PYTHON_HOST") {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Some(configured);
+        }
+    }
     let exe = std::env::current_exe().ok()?;
     let name = format!("hermes-python-host{}", std::env::consts::EXE_SUFFIX);
     let depth = if cfg!(debug_assertions) { 5 } else { 1 };

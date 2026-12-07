@@ -57,6 +57,8 @@ impl State {
     }
     pub fn shows(&self, id: &str) -> bool { !self.preferences.hidden.contains(id) }
     pub fn turn_started(&mut self) { self.turn_started = Some(Instant::now()); self.stream_started = None; self.last_text = None; self.stream_bytes = 0; }
+    #[cfg(test)]
+    pub fn streamed_bytes(&self) -> usize { self.stream_bytes }
     pub fn streamed(&mut self, bytes: usize) {
         let now = Instant::now();
         let start = *self.stream_started.get_or_insert(now);

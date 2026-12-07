@@ -14,7 +14,7 @@ blake3 = "1"
 tokio.workspace = true
 hermes-engine = { path = "../../engine" }
 hermes-library = { path = "../../library" }
-reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "0e554a5879c65ed90529bb162b073882e7e760bb", optional = true }
+reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1c638ed81fa255092cbac890157a6a917a16b604", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

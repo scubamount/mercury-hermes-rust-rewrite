@@ -283,8 +283,10 @@ impl CronFields {
             } else {
                 BTreeSet::from([0])
             },
-            any_day: parts[2] == "*",
-            any_weekday: parts[4] == "*",
+            // As in Cronie, a day field that starts with `*` (`*`, `*/1`, `*/2`) is unrestricted,
+            // so the other day field alone decides: `0 9 */1 * MON` runs on Mondays only.
+            any_day: parts[2].starts_with('*'),
+            any_weekday: parts[4].starts_with('*'),
         };
         Ok(fields)
     }
@@ -448,6 +450,19 @@ mod tests {
         assert!(Schedule::parse("0 25 * * *", now, "UTC").is_err());
         assert!(Schedule::parse("0m", now, "UTC").is_err());
         assert!(Schedule::parse("every 2h", now, "invalid/zone").is_err());
+    }
+    #[test]
+    fn a_stepped_star_day_field_still_leaves_the_weekday_in_charge() {
+        let tuesday = at("2026-12-01T00:00:00Z");
+        for expr in ["0 9 * * MON", "0 9 */1 * MON", "0 9 * */1 MON"] {
+            let schedule = Schedule::parse(expr, tuesday, "UTC").unwrap();
+            assert_eq!(schedule.next_after(tuesday, "UTC").unwrap().unwrap(), at("2026-12-07T09:00:00Z"), "{expr}");
+        }
+        // Both fields restricted: either one matching is enough, as in Cronie.
+        let either = Schedule::parse("0 9 1 * MON", tuesday, "UTC").unwrap();
+        assert_eq!(either.next_after(tuesday, "UTC").unwrap().unwrap(), at("2026-12-01T09:00:00Z"));
+        let weekly_dom = Schedule::parse("0 9 1 * */1", tuesday, "UTC").unwrap();
+        assert_eq!(weekly_dom.next_after(at("2026-12-01T10:00:00Z"), "UTC").unwrap().unwrap(), at("2027-01-01T09:00:00Z"));
     }
     #[test]
     fn pinned_timezone_and_dst_gap_and_fold_produce_future_instants() {
