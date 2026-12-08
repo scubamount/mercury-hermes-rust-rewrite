@@ -152,6 +152,7 @@ impl crate::Hermes {
                     let scope = if let Some(audience) = &self.chat.roster_audience { serde_json::to_string(audience).ok()? }
                         else { self.chat.scope.as_deref().map(|id| format!("project:{id}")).unwrap_or_else(|| "general".into()) };
                     let route = format!("{}:scope:{scope}", selected.view_key()?);
+                    let auth_origin = selected.auth_origin()?.to_owned();
                     let (url, token, tls_ca, tls_pin) = match selected {
                         crate::remote::Route::Local => return None,
                         crate::remote::Route::Remote { origin, token, tls_ca, tls_pin, .. } => (origin, token, tls_ca, tls_pin),
@@ -161,6 +162,7 @@ impl crate::Hermes {
                         Access::Remote {
                             root: root.clone(),
                             url,
+                            auth_origin,
                             token,
                             tls_ca,
                             tls_pin,
@@ -771,6 +773,30 @@ mod tests {
         let mut p = vt100::Parser::new(4, 20, 0);
         p.process(b"old\r\x1b[2Knew");
         assert_eq!(p.screen().contents(), "new");
+    }
+
+    #[test]
+    fn a_mounted_profile_gets_its_own_terminal_scope_and_dashboard_sign_in() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let dashboard = "https://stock.example";
+            crate::gateway_oauth::save_stock_fixture_login(&root, dashboard);
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = dashboard.into();
+            app.connections.stock_profiles.push(crate::remote::StockProfile { name: "worker".into(), model: None });
+            app.refresh_gateway_route();
+            app.chat.ready = true;
+            app.sync_terminal_context();
+            let default_scope = app.terminal.target.as_ref().unwrap().scope.route.clone();
+            let _ = app.update(crate::Message::Connection(crate::connections::Action::StockProfile("worker".into())));
+            app.chat.ready = true;
+            app.sync_terminal_context();
+            let mounted = app.terminal.target.as_ref().unwrap();
+            assert_ne!(mounted.scope.route, default_scope);
+            assert!(matches!(&mounted.access, Access::Remote { url, auth_origin, .. }
+                if url == "https://stock.example/p/worker" && auth_origin == dashboard));
+        });
     }
 
     #[test]

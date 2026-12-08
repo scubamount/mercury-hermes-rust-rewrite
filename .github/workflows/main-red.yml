@@ -1,0 +1,45 @@
+name: Main red tracker
+# One issue, labelled main-red, stays open while main's Build fails and lists what failed
+# (scripts/main-red-tracker.sh); main's next passing Build closes it. A pull request that fails
+# only because main is broken can be told apart at a glance.
+on:
+  # zizmor flags workflow_run because a job that checks out or runs the triggering branch would run
+  # its code with this token. These jobs check out only main's scripts and read the API.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Build]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Build run to report on
+        required: true
+        type: string
+permissions: {}
+# One writer at a time, so two runs never both find no issue and open one each.
+concurrency:
+  group: main-red-tracker
+  cancel-in-progress: false
+jobs:
+  track:
+    name: Open, update or close the main-red issue
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/main-red-tracker.sh
+            scripts/ci-failures.sh
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run-id || github.event.workflow_run.id }}
+        run: scripts/main-red-tracker.sh "$REPO" "$RUN_ID"

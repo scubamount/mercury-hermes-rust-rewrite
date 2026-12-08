@@ -47,6 +47,14 @@ cargo test --locked -p hermes-python-host --test plugin
 
 The [process tests](tests/plugin.rs) launch the real executable with fixtures for initialization, stdout framing, registration, cancellation, and shutdown. The [Rust wire](src/wire.rs) owns framing and transport diagnostics. [The Python dispatcher](src/host.py) handles initialization and callback dispatch.
 
+## Contribution lifecycle
+
+When a Python plugin starts, Hermes publishes its contribution inventory after registration and the host handshake succeed. An activation failure runs the plugin's cleanup and withdraws every contribution registered during startup. Each registration has an owner and an idempotent disposal handle. The memory provider, platform registration, context reference, system prompt section, tool, command, and hook registrations all participate in this lifecycle.
+
+**Capabilities → Plugins** and the gateway's `plugins.list` show the timing of changes. Commands and hooks use the current activation. Provider and platform registrations are created during activation and retired on reload. Tool definitions, prompt sections, and context reference bindings follow the chat's saved prompt snapshot. After a plugin is disabled, revoked, or replaced, a chat can retain frozen text and tool descriptions while live callback dispatch checks the current activation.
+
+Use `register_system_prompt_section(id, content)` to add text at the next native chat's prompt boundary. A callable receives the session ID, source, and workspace in a read-only mapping. Use `register_context_reference(provider)` with a custom `prefix` and `expand(target)` to resolve a user-written `@prefix:value` in a chat that admitted the registration. Hermes saves the expanded text on that turn.
+
 ## Related docs
 
 - [Python plugin process decision](../../docs/decisions/0003-python-plugin-host-process.md)

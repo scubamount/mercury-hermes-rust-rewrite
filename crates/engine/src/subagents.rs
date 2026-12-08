@@ -1,70 +1,58 @@
-//! `delegate_task` (tools/delegate_tool.py): the agent spawns child agents in
-//! isolated contexts, each with its own saved session under
-//! `<profile>/subagents/`, running in parallel (at most 3 at once). Children
-//! cannot delegate further. Their tool approvals reach the user like the
-//! parent's, and every change streams as an `Event::Subagent` for the Agents
-//! page's spawn tree. The parent gets each child's final answer.
-use crate::{CancellationToken, Config, Entry, Event, Session, Status};
+//! Scoped child agent execution and durable parent-owned results.
+use crate::{CancellationToken, Entry, Event, Session, Status};
 use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{future::Future, path::{Path, PathBuf}, pin::Pin, sync::Arc};
+use std::{path::PathBuf, time::Duration};
+
+mod execution;
+mod ledger;
+mod policy;
+pub(crate) use execution::{Parent, delegate};
+pub use execution::outcome;
+pub use ledger::DelegationControls;
+pub use policy::{DelegationRole, DelegationSettings};
+pub(crate) use policy::ChildGrant;
 
 pub const MAX_TASKS: usize = 6;
 pub const MAX_CONCURRENT: usize = 3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Progress {
     pub id: String, pub delegation_id: String, pub goal: String,
-    /// queued | running | completed | failed | interrupted
+    /// queued | running | cancelling | completed | failed | interrupted
     pub status: String,
     pub task_index: usize, pub task_count: usize, pub started_at: i64, pub updated_at: i64,
-    pub summary: Option<String>, pub current_tool: Option<String>, pub tool_count: usize,
+    pub summary: Option<String>, pub current_tool: Option<String>,
+    #[serde(alias = "tool_calls")]
+    pub tool_count: usize,
     pub preview: String, pub session_dir: PathBuf, pub model: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub route: String,
+    #[serde(default)]
+    pub background: bool,
 }
 
 pub fn spec() -> Value {
-    json!({"type":"function","function":{"name":"delegate_task","description":format!("Spawn up to {MAX_TASKS} subagents in isolated contexts to work in parallel ({MAX_CONCURRENT} at a time). Each child sees only its own goal and context, can use the same tools (not delegation), and returns a final answer. Use for independent, self-contained pieces of work."),
-        "parameters":{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"maxItems":MAX_TASKS,"items":{"type":"object","properties":{
-            "goal":{"type":"string","description":"What this subagent should accomplish. Be specific and self-contained."},
-            "context":{"type":"string","description":"Background THIS child needs: file paths, error messages, constraints."}},"required":["goal"]}}},"required":["tasks"]}}})
+    json!({"type":"function","function":{"name":"delegate_task",
+        "description":format!("Run up to {MAX_TASKS} independent children under the profile's delegation roles. Foreground tasks return their answers. The status and cancel actions accept an ID owned by this conversation."),
+        "parameters":{"type":"object","properties":{
+            "action":{"type":"string","enum":["start","status","cancel"],"default":"start"},
+            "id":{"type":"string","description":"A child task ID or a delegation ID. Omit for all statuses."},
+            "background":{"type":"boolean","description":"Return the task IDs immediately if their role allows background execution."},
+            "tasks":{"type":"array","minItems":1,"maxItems":MAX_TASKS,"items":{"type":"object","properties":{
+                "goal":{"type":"string","description":"The child's self-contained goal."},
+                "context":{"type":"string","description":"Information and constraints for this child."},
+                "role":{"type":"string","description":"A configured role. Omit to inherit the parent's role or use the profile default."},
+                "route":{"type":"string","description":"An allowed named route. Omit to inherit the parent's route."}
+            },"required":["goal"]}}
+        }}}})
 }
 
 fn now() -> i64 { chrono::Utc::now().timestamp() }
-
-/// Run the delegation and return the JSON result for the parent model.
-/// Boxed with an explicit `Send` bound: a child turn can reach this tool again
-/// (it does not, children never get it), and the erased type breaks that cycle.
-pub(crate) fn delegate<'a>(args: &'a Value, config: Config, options: crate::models::GenerationOptions, profile_root: &'a Path, workspace: &'a Path, native_enrolled: bool, processes: Option<crate::processes::Terminals>,
-    runtime: Arc<crate::plugins::PluginRuntime>, events: &'a Sender<Event>, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-    Box::pin(delegate_inner(args, config, options, profile_root, workspace, native_enrolled, processes, runtime, events, cancel))
-}
-async fn delegate_inner(args: &Value, config: Config, options: crate::models::GenerationOptions, profile_root: &Path, workspace: &Path, native_enrolled: bool, processes: Option<crate::processes::Terminals>,
-    runtime: Arc<crate::plugins::PluginRuntime>, events: &Sender<Event>, cancel: CancellationToken) -> Value {
-    let tasks = match validate_tasks(args) { Ok(tasks) => tasks, Err(error) => return error };
-    let delegation = uuid_like();
-    let count = tasks.len();
-    let mut progress: Vec<Progress> = tasks.iter().enumerate().map(|(i, (goal, _))| Progress {
-        id: format!("{delegation}-{i}"), delegation_id: delegation.clone(), goal: goal.clone(), status: "queued".into(), task_index: i, task_count: count,
-        started_at: now(), updated_at: now(), session_dir: profile_root.join("subagents").join(format!("{delegation}-{i}")), model: config.model.clone(), ..Default::default()
-    }).collect();
-    for p in &progress { let _ = events.send(Event::Subagent(p.clone())).await; }
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
-    let runs = tasks.into_iter().zip(progress.iter_mut()).map(|((goal, context), progress)| {
-        let (config, options, semaphore, cancel, processes) = (config.clone(), options.clone(), semaphore.clone(), cancel.clone(), processes.clone());
-        let runtime = runtime.clone();
-        async move {
-            let _permit = semaphore.acquire().await;
-            if crate::hosted_effects::check().is_err() {
-                progress.status = "interrupted".into();
-                return;
-            }
-            run_child(goal, context, progress, config, options, profile_root, workspace, native_enrolled, processes, runtime, events, cancel).await;
-        }
-    });
-    futures_util::future::join_all(runs).await;
-    json!({"delegation_id": delegation, "results": progress.iter().map(|p| json!({"task_index":p.task_index,"goal":p.goal,"status":p.status,"summary":p.summary,"tool_calls":p.tool_count})).collect::<Vec<_>>()})
-}
 
 fn validate_tasks(args: &Value) -> Result<Vec<(String, String)>, Value> {
     let tasks = args.get("tasks").and_then(Value::as_array)
@@ -114,31 +102,73 @@ fn a_subagent_prompt_reads_no_files_or_links() {
     assert!(prompt.contains("plan.txt") && prompt.contains("example.com"));
 }
 
-fn uuid_like() -> String {
-    let mut b = [0u8; 6];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("system RNG");
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_child(goal: String, context: String, progress: &mut Progress, config: Config, options: crate::models::GenerationOptions, profile_root: &Path, workspace: &Path, native_enrolled: bool, processes: Option<crate::processes::Terminals>,
-    runtime: Arc<crate::plugins::PluginRuntime>, events: &Sender<Event>, cancel: CancellationToken) {
+async fn run_child(
+    work: execution::Child, progress: &mut Progress, parent: &Parent,
+    events: Option<&Sender<Event>>, cancel: CancellationToken,
+) {
     let fail = |p: &mut Progress, why: String| { p.status = "failed".into(); p.summary = Some(why); p.updated_at = now(); };
-    if let Err(e) = std::fs::create_dir_all(&progress.session_dir) { fail(progress, e.to_string()); let _ = events.send(Event::Subagent(progress.clone())).await; return; }
-    let mut child = match Session::open_for_profile_with_enrollment(&progress.session_dir, Some(workspace), profile_root, native_enrolled) { Ok(s) => s, Err(e) => { fail(progress, format!("{e:#}")); let _ = events.send(Event::Subagent(progress.clone())).await; return; } };
-    child.set_plugin_runtime(runtime);
+    let timeout_seconds = work.grant.limits.timeout_seconds;
+    let timeout = async move {
+        match timeout_seconds {
+            Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(timeout);
+    let (config, options, wire) = if let Some(target) = &work.target {
+        let mut chain = crate::fallback::Chain::new(
+            parent.config.clone(), parent.options.clone(), vec![target.clone()],
+        );
+        let mut tried = Default::default();
+        let resolved = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                progress.status = "interrupted".into();
+                return;
+            }
+            _ = &mut timeout => {
+                progress.status = "interrupted".into();
+                progress.summary = Some("The child could not resolve its route within its time limit.".into());
+                return;
+            }
+            provider = chain.next(&parent.profile, &mut tried) => provider,
+        };
+        let Some(provider) = resolved else {
+            fail(progress, format!("Could not resolve delegation route {}", progress.route));
+            return;
+        };
+        (provider.turn_config(), provider.options().clone(), target.api_mode)
+    } else {
+        (parent.config.clone(), parent.options.clone(), parent.wire)
+    };
+    progress.model.clone_from(&config.model);
+    if let Err(e) = std::fs::create_dir_all(&progress.session_dir) { fail(progress, e.to_string()); return; }
+    let mut child = match Session::open_for_profile_with_enrollment(&progress.session_dir, Some(&parent.workspace), &parent.profile, parent.native_enrolled) {
+        Ok(child) => child,
+        Err(error) => { fail(progress, format!("{error:#}")); return; }
+    };
+    child.set_plugin_runtime(parent.runtime.clone());
     child.child = true;
-    if let Some(terminals) = processes { child.enable_child_processes(terminals); }
+    if work.grant.limits.terminal_tools && let Some(terminals) = &parent.processes {
+        child.enable_child_processes(terminals.clone());
+    }
+    child.delegation_grant = Some(work.grant);
     progress.status = "running".into(); progress.updated_at = now();
-    let _ = events.send(Event::Subagent(progress.clone())).await;
-    let prompt = child_prompt(&goal, &context);
+    if let Some(events) = events { let _ = events.send(Event::Subagent(progress.clone())).await; }
+    let prompt = child_prompt(&work.goal, &work.context);
     let (tx, rx) = async_channel::unbounded();
-    let parent = events.clone();
+    let events = events.cloned();
     let mut live = progress.clone();
     let forward = tokio::spawn(async move {
         while let Ok(event) = rx.recv().await {
             match event {
-                Event::Approval { call, answer } => { let _ = parent.send(Event::Approval { call, answer }).await; }
+                Event::Approval { call, answer } => {
+                    if let Some(events) = &events {
+                        let _ = events.send(Event::Approval { call, answer }).await;
+                    } else {
+                        let _ = answer.try_send(false);
+                    }
+                }
                 Event::Snapshot(history) => if let Some(turn) = history.turns.last() {
                     let calls: Vec<_> = turn.entries.iter().filter_map(|e| if let Entry::Assistant { calls, .. } = e { Some(calls) } else { None }).flatten().collect();
                     let done = turn.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count();
@@ -148,21 +178,24 @@ async fn run_child(goal: String, context: String, progress: &mut Progress, confi
                         live.preview = text.chars().rev().take(220).collect::<Vec<_>>().into_iter().rev().collect();
                     }
                     live.updated_at = now();
-                    let _ = parent.send(Event::Subagent(live.clone())).await;
+                    if let Some(events) = &events { let _ = events.send(Event::Subagent(live.clone())).await; }
                 },
                 Event::Text(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
             }
         }
     });
-    let result = if let Some(expires_at_ms) = crate::hosted_effects::expires_at_ms() {
-        let controls = crate::TurnControls {
-            volatile_history: true,
-            hosted_lease_expires_at_ms: Some(expires_at_ms),
-            ..Default::default()
-        };
-        child.run_controlled_turn(config, options, prompt, vec![], tx, cancel, controls).await
-    } else {
-        child.turn_with_options(config, options, prompt, vec![], tx, cancel).await
+    let expires_at = crate::hosted_effects::expires_at_ms();
+    let controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    let result = {
+        let turn = child.execute(config, options, prompt, vec![], tx, cancel.clone(), expires_at.is_none(), controls);
+        tokio::pin!(turn);
+        tokio::select! {
+            outcome = &mut turn => outcome,
+            _ = &mut timeout => {
+                cancel.cancel();
+                turn.await
+            }
+        }
     };
     let _ = forward.await;
     let turn = child.history().turns.last().cloned();
@@ -176,5 +209,33 @@ async fn run_child(goal: String, context: String, progress: &mut Progress, confi
         (_, Some(Status::Failed(why))) => fail(progress, why),
         _ => fail(progress, "The subagent stopped without an answer".into()),
     }
-    let _ = events.send(Event::Subagent(progress.clone())).await;
+}
+
+fn child_turn_controls(
+    parent_unattended: bool,
+    background: bool,
+    expires_at: Option<i64>,
+    wire: Option<crate::cliproxyapi::Wire>,
+) -> crate::TurnControls {
+    crate::TurnControls {
+        unattended: parent_unattended || background,
+        volatile_history: expires_at.is_some(),
+        hosted_lease_expires_at_ms: expires_at,
+        delegate_wire: wire,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn children_keep_the_parent_lease_and_cannot_prompt_when_unattended() {
+    for (unattended, background, expected) in [(true, false, true), (false, true, true), (false, false, false)] {
+        let controls = child_turn_controls(unattended, background, Some(42), Some(crate::cliproxyapi::Wire::CodexResponses));
+        assert_eq!(controls.unattended, expected);
+        assert!(controls.volatile_history);
+        assert_eq!(controls.hosted_lease_expires_at_ms, Some(42));
+        assert!(matches!(controls.delegate_wire, Some(crate::cliproxyapi::Wire::CodexResponses)));
+    }
+    let local = child_turn_controls(false, false, None, None);
+    assert!(!local.volatile_history);
+    assert_eq!(local.hosted_lease_expires_at_ms, None);
 }

@@ -26,6 +26,18 @@ pub struct Model {
     /// A separate billing key may list this model only inside a group.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_only: bool,
+    /// Catalog model kind: `chat`, `decision`, `embedding`, `image`, and so on.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub model_type: Option<String>,
+    /// The protocol OpenCode serves natively for this model, when the catalog says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_api: Option<String>,
+    /// Per-protocol native endpoints and compatibility notes from the catalog.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api: BTreeMap<String, ModelApi>,
+    /// OpenCode Go plan metadata, when this catalog is the Go gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go: Option<GoModelInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,11 +68,81 @@ impl Model {
             .any(|name| name == parameter)
     }
 
+    pub fn is_chat(&self) -> bool {
+        self.model_type.as_deref().is_none_or(|kind| kind == "chat")
+    }
+
+    pub fn reasoning_field(&self, protocol: &str) -> Option<&str> {
+        self.api
+            .get(protocol)
+            .and_then(|api| api.compatibility.reasoning_field.as_deref())
+    }
+
     pub fn for_provider_group(mut self, group: Option<&str>) -> Self {
         if let Some(metadata) = group.and_then(|group| self.group_metadata.get(group)).cloned() {
             metadata.apply(&mut self);
         }
         self
+    }
+}
+
+/// One entry in a catalog model's `api` map. `base_url` is the native endpoint base;
+/// `compatibility.reasoning_field` names the wire field that carries reasoning.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelApi {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub compatibility: ModelCompatibility,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCompatibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+}
+
+/// OpenCode Go plan metadata. These are policy facts, not capability claims.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoModelInfo {
+    /// Monthly usage weight per Go plan, keyed by plan (`go`, `go-plus`, `go-teams`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub monthly_usage: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_regions: Option<bool>,
+}
+
+/// The three OpenCode Go usage windows returned by `GET {base}/v1/usage`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling: Option<GoUsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<GoUsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly: Option<GoUsageWindow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoUsageWindow {
+    /// `ok` or `rate-limited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Whole percent used, 0–100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    /// When the window resets, as ISO 8601.
+    #[serde(default, rename = "resetsAt", skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+impl GoUsageWindow {
+    pub fn limited(&self) -> bool {
+        self.status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("rate-limited"))
     }
 }
 
@@ -148,6 +230,61 @@ impl ModelMetadata {
     }
 }
 
+/// The provider-native route chosen for one model: the wire protocol, the catalog's base URL,
+/// and the reasoning field/efforts the catalog declares for that protocol. It is persisted with
+/// the saved endpoint so sessions created without desktop options still route natively.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+}
+
+impl NativeRoute {
+    pub fn is_empty(&self) -> bool {
+        self.protocol.is_none()
+            && self.base_url.is_none()
+            && self.reasoning_field.is_none()
+            && self.reasoning_efforts.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(protocol) = &self.protocol {
+            ensure!(
+                !protocol.is_empty()
+                    && protocol.len() <= 64
+                    && protocol.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
+                "Unsupported provider protocol"
+            );
+        }
+        if let Some(url) = &self.base_url {
+            ensure!(!url.chars().any(char::is_control) && url.len() <= 2048, "Invalid provider base URL");
+        }
+        if let Some(field) = &self.reasoning_field {
+            ensure!(
+                !field.is_empty()
+                    && field.len() <= 64
+                    && field.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
+                "Invalid reasoning field"
+            );
+        }
+        ensure!(self.reasoning_efforts.len() <= 32, "Too many reasoning efforts");
+        for effort in &self.reasoning_efforts {
+            ensure!(
+                ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort.as_str()),
+                "Unsupported reasoning effort"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationOptions {
@@ -162,6 +299,24 @@ pub struct GenerationOptions {
     pub reasoning_object: bool,
     #[serde(default)]
     pub max_completion_tokens: bool,
+    /// The native protocol chosen for this model (`chat-completions`, `responses`, or
+    /// `messages`). Persisted with the model options; `None` falls back to Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_protocol: Option<String>,
+    /// The catalog's native base URL for the chosen protocol, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    /// The catalog field that carries reasoning text for Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    /// The catalog's supported reasoning efforts for the selected model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    /// OpenCode Go conversation identity for `x-opencode-session`. Runtime data only: it is
+    /// derived per conversation and never serialized with saved options or turn records.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub session_id: String,
 }
 impl GenerationOptions {
     pub fn validate(&self) -> Result<()> {
@@ -187,8 +342,50 @@ impl GenerationOptions {
                 "Unsupported reasoning effort"
             );
         }
-        Ok(())
+        self.native_route().validate()
     }
+
+    /// The native route this option set applies to the selected model.
+    pub fn native_route(&self) -> NativeRoute {
+        NativeRoute {
+            protocol: self.api_protocol.clone(),
+            base_url: self.api_base_url.clone(),
+            reasoning_field: self.reasoning_field.clone(),
+            reasoning_efforts: self.reasoning_efforts.clone(),
+        }
+    }
+
+    /// Replace the native route fields as one unit.
+    pub fn set_native_route(&mut self, route: &NativeRoute) {
+        self.api_protocol.clone_from(&route.protocol);
+        self.api_base_url.clone_from(&route.base_url);
+        self.reasoning_field.clone_from(&route.reasoning_field);
+        self.reasoning_efforts.clone_from(&route.reasoning_efforts);
+    }
+
+    /// Fill native route fields that are absent, keeping an explicit per-session choice.
+    /// A route for a different protocol never overwrites the session's selected protocol.
+    pub fn fill_native_route(&mut self, route: &NativeRoute) {
+        if route.is_empty() {
+            return;
+        }
+        if self.api_protocol.is_none() {
+            self.set_native_route(route);
+            return;
+        }
+        if self.api_protocol == route.protocol {
+            if self.api_base_url.is_none() {
+                self.api_base_url.clone_from(&route.base_url);
+            }
+            if self.reasoning_field.is_none() {
+                self.reasoning_field.clone_from(&route.reasoning_field);
+            }
+            if self.reasoning_efforts.is_empty() {
+                self.reasoning_efforts.clone_from(&route.reasoning_efforts);
+            }
+        }
+    }
+
     pub(crate) fn apply(&self, body: &mut Value, anthropic: bool) -> Result<()> {
         self.validate()?;
         if self.fast && !anthropic{body["service_tier"]=json!("priority");}
@@ -247,6 +444,48 @@ pub async fn discover(config: Config) -> Result<Vec<Model>> {
     list_catalog(config, true).await
 }
 
+/// Read the OpenCode Go usage meters. This is a plain authenticated GET and never runs
+/// inference.
+pub async fn opencode_go_usage(config: Config) -> Result<GoUsage> {
+    ensure!(config.kind.is_opencode_go(), "OpenCode Go usage is only available for OpenCode Go");
+    let provider = Provider::for_catalog(config)?;
+    provider.opencode_go_usage().await
+}
+
+const GO_LIMIT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn cached_go_limit_is_fresh(at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(at) < GO_LIMIT_TTL
+}
+
+/// The catalog's `limit.output` for a Go model. The lookup is cached briefly so the
+/// per-turn output clamp does not add a catalog request to every message.
+pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
+    static LIMITS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<u64>)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let key = (config.base_url.clone(), config.model.clone());
+    if let Ok(limits) = LIMITS.lock()
+        && let Some((at, limit)) = limits.get(&key)
+        && cached_go_limit_is_fresh(*at, std::time::Instant::now())
+    {
+        return *limit;
+    }
+    let limit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        discover(config.clone()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|models| models.into_iter().find(|model| model.id == config.model))
+    .and_then(|model| model.max_output_tokens);
+    if let Ok(mut limits) = LIMITS.lock() {
+        limits.insert(key, (std::time::Instant::now(), limit));
+    }
+    limit
+}
+
 /// List available models, observing the CLIProxyAPI catalog TTL unless refreshed explicitly.
 pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
     let config = catalog_config(config, accounts::access_token).await?;
@@ -255,7 +494,7 @@ pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
     if kind == ProviderKind::CliProxyApi {
         return cliproxyapi::discover(&provider, refresh).await;
     }
-    discover_catalog(provider.catalog_requests()?, |_, _| None).await
+    discover_catalog(kind, provider.catalog_requests()?, |_, _| None).await
 }
 
 async fn catalog_config<F, Fut>(config: Config, token: F) -> Result<Config>
@@ -276,11 +515,12 @@ where
 
 /// Read a bounded provider catalog using the provider's grouping rule.
 pub async fn discover_catalog(
+    kind: ProviderKind,
     requests: Vec<reqwest::RequestBuilder>,
     group: impl Fn(&str, Option<&str>) -> Option<String>,
 ) -> Result<Vec<Model>> {
     for request in requests {
-        let models = read_catalog_response(request, &group, false).await?;
+        let models = read_catalog_response(kind, request, &group, false).await?;
         if !models.is_empty() {
             return Ok(models);
         }
@@ -293,10 +533,25 @@ pub async fn read_catalog(
     request: reqwest::RequestBuilder,
     group: impl Fn(&str, Option<&str>) -> Option<String>,
 ) -> Result<Vec<Model>> {
-    read_catalog_response(request, &group, true).await
+    read_catalog_response(ProviderKind::Auto, request, &group, true).await
 }
 
+/// A model-catalog request failed. Discovery is a read-only capability check rather than an
+/// inference attempt, so an HTTP 401 from a catalog must never make the inference fallback path
+/// treat the selected provider as unavailable and switch models.
+#[derive(Debug)]
+pub(crate) struct CatalogFailure(anyhow::Error);
+
+impl std::fmt::Display for CatalogFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for CatalogFailure {}
+
 async fn read_catalog_response(
+    kind: ProviderKind,
     request: reqwest::RequestBuilder,
     group: &impl Fn(&str, Option<&str>) -> Option<String>,
     authoritative: bool,
@@ -312,11 +567,11 @@ async fn read_catalog_response(
             .send()
             .await
             .map_err(|_| anyhow!("Could not reach the provider model catalog"))?;
-        ensure!(
-            response.status().is_success(),
-            "Model discovery returned HTTP {}; check this provider's connection and credentials",
-            response.status()
-        );
+        if !response.status().is_success() {
+            // Use the same entitlement mapping as inference so Discover models reports an
+            // uncovered key or plan verbatim instead of a generic credential hint.
+            return Err(CatalogFailure(crate::provider::http_error(response, true, kind).await).into());
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -384,12 +639,114 @@ fn catalog_entries(
             .filter(|name| name.len() < 128)
             .map(str::to_owned)
             .collect();
+        let capabilities = entry.get("capabilities").filter(|value| value.is_object());
+        let reasoning = capabilities.and_then(|capabilities| capabilities.get("reasoning"));
+        let reasoning_efforts: Vec<String> = reasoning
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|effort| matches!(*effort, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+            .map(str::to_owned)
+            .collect();
+        let supports_reasoning = reasoning
+            .and_then(|reasoning| reasoning.get("supported").and_then(Value::as_bool))
+            .or_else(|| {
+                reasoning
+                    .and_then(|reasoning| reasoning.get("toggle").and_then(Value::as_bool))
+                    .filter(|toggle| *toggle)
+            })
+            .or_else(|| (!reasoning_efforts.is_empty()).then_some(true));
         if entry.get("supported_reasoning_levels").and_then(Value::as_array)
             .is_some_and(|levels| levels.iter().any(|level| level["effort"].is_string()))
             && !supported_parameters.iter().any(|parameter| parameter == "reasoning")
         {
             supported_parameters.push("reasoning".into());
         }
+        if supports_reasoning == Some(true)
+            && !supported_parameters.iter().any(|parameter| matches!(parameter.as_str(), "reasoning" | "reasoning_effort"))
+        {
+            supported_parameters.push("reasoning_effort".into());
+        }
+        if capabilities
+            .and_then(|capabilities| capabilities.get("temperature"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            && !supported_parameters.iter().any(|parameter| parameter == "temperature")
+        {
+            supported_parameters.push("temperature".into());
+        }
+        let inputs: Vec<&str> = entry
+            .pointer("/modalities/input")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let modalities_known = !inputs.is_empty();
+        // Catalogs spell these either as a bare family (`image`, `pdf`) or as a MIME type
+        // (`image/png`, `application/pdf`). Accept both shapes.
+        let supports_vision = modalities_known.then(|| {
+            inputs.iter().any(|kind| matches!(*kind, "image") || kind.starts_with("image/"))
+        });
+        let supports_pdf = modalities_known.then(|| {
+            inputs.iter().any(|kind| matches!(*kind, "pdf" | "application/pdf"))
+        });
+        let supports_tools = capabilities
+            .and_then(|capabilities| capabilities.pointer("/tools/supported"))
+            .and_then(Value::as_bool);
+        let supports_structured_output = capabilities
+            .and_then(|capabilities| capabilities.get("structured_output"))
+            .and_then(Value::as_bool);
+        let max_output_tokens = entry
+            .pointer("/top_provider/max_completion_tokens")
+            .or_else(|| entry.get("max_output_tokens"))
+            .or_else(|| entry.pointer("/limit/output"))
+            .and_then(Value::as_u64);
+        if max_output_tokens.is_some()
+            && !supported_parameters.iter().any(|parameter| matches!(parameter.as_str(), "max_tokens" | "max_completion_tokens"))
+        {
+            supported_parameters.push("max_tokens".into());
+        }
+        let api: BTreeMap<String, ModelApi> = entry
+            .get("api")
+            .and_then(Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(protocol, spec)| {
+                        let base_url = spec.get("base_url").and_then(Value::as_str).map(str::to_owned);
+                        let reasoning_field = spec
+                            .pointer("/compatibility/reasoning_field")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        (
+                            protocol.clone(),
+                            ModelApi {
+                                base_url,
+                                compatibility: ModelCompatibility { reasoning_field },
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let go = entry.get("go").filter(|value| value.is_object()).map(|go| GoModelInfo {
+            monthly_usage: go
+                .get("monthly_usage")
+                .and_then(Value::as_object)
+                .map(|usage| {
+                    usage
+                        .iter()
+                        .filter_map(|(plan, value)| value.as_u64().map(|value| (plan.clone(), value)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            training: go.get("training").and_then(Value::as_bool),
+            zdr: go.get("zdr").and_then(Value::as_bool),
+            limited_regions: go.get("limited_regions").and_then(Value::as_bool),
+        });
         let zero = |key: &str| {
             entry
                 .pointer(&format!("/pricing/{key}"))
@@ -410,15 +767,36 @@ fn catalog_entries(
                 .unwrap_or(id)
                 .into(),
             provider_groups,
+            model_type: entry
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|kind| kind.len() < 64)
+                .map(str::to_owned),
+            recommended_api: entry
+                .get("recommended_api")
+                .and_then(Value::as_str)
+                .filter(|api| api.len() < 64)
+                .map(str::to_owned),
+            api,
+            go,
+            supports_vision,
+            supports_pdf,
+            supports_structured_output,
+            supports_tools,
+            supports_reasoning,
+            model_family: entry
+                .get("family")
+                .and_then(Value::as_str)
+                .filter(|family| family.len() < 128)
+                .map(str::to_owned),
+            reasoning_efforts,
             context_length: entry
                 .get("context_length")
                 .or_else(|| entry.get("max_input_tokens"))
                 .or_else(|| entry.get("context_window"))
+                .or_else(|| entry.pointer("/limit/context"))
                 .and_then(Value::as_u64),
-            max_output_tokens: entry
-                .pointer("/top_provider/max_completion_tokens")
-                .or_else(|| entry.get("max_output_tokens"))
-                .and_then(Value::as_u64),
+            max_output_tokens,
             supported_parameters,
             free: zero("prompt") && zero("completion"),
             ..Model::default()
@@ -431,6 +809,12 @@ fn catalog_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_native_route_is_empty() {
+        assert!(NativeRoute::default().is_empty());
+        assert!(!NativeRoute { reasoning_efforts: vec!["low".into()], ..Default::default() }.is_empty());
+    }
 
     #[tokio::test]
     async fn discovery_reads_later_pages_and_returns_each_model_id_once() {
@@ -532,7 +916,7 @@ mod tests {
                 .query(&[("client_version", version)])
                 .bearer_auth("catalog-fixture-token")
         }).collect();
-        let catalog = discover_catalog(requests, |_, _| None).await.unwrap();
+        let catalog = discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.unwrap();
         assert_eq!(catalog[0].id, "fallback-fixture-model");
         assert_eq!(seen.load(Ordering::SeqCst), 2);
         server.abort();
@@ -562,7 +946,7 @@ mod tests {
                 client.get(format!("http://{address}/models?status={status}")),
                 client.get(format!("http://{address}/models?status=200")),
             ];
-            let error = discover_catalog(requests, |_, _| None).await.unwrap_err().to_string();
+            let error = discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.unwrap_err().to_string();
             assert!(error.contains(&format!("HTTP {status}")));
             assert_eq!(seen.load(Ordering::SeqCst), 1);
         }
@@ -572,7 +956,7 @@ mod tests {
             client.get(format!("http://{address}/models?status=200")),
             client.get(format!("http://{address}/models?status=200")),
         ];
-        assert!(discover_catalog(requests, |_, _| None).await.is_err());
+        assert!(discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.is_err());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -592,4 +976,367 @@ mod tests {
         assert_eq!(body(GenerationOptions { reasoning_effort: Some("none".into()), reasoning_object: true, ..Default::default() })["reasoning"], json!({"enabled": false}));
         assert!(body(GenerationOptions::default()).get("reasoning_effort").is_none());
     }
+}
+
+#[cfg(test)]
+mod opencode_go_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn go_entries_expose_limits_protocols_and_policy_metadata() {
+        let entries = json!([{
+            "id": "deepseek-v4.1-flash",
+            "name": "DeepSeek V4.1 Flash 1017",
+            "type": "chat",
+            "modalities": {"input": ["text", "image/png", "application/pdf"], "output": ["text"]},
+            "capabilities": {
+                "tools": {"supported": true},
+                "reasoning": {"supported": true, "effort": ["low", "high", "max"]},
+                "structured_output": true,
+                "temperature": true
+            },
+            "limit": {"context": 1000000, "output": 384000},
+            "api": {"chat-completions": {
+                "base_url": "https://opencode.ai/inference/go/openai/v1",
+                "compatibility": {"reasoning_field": "reasoning_content"}
+            }},
+            "recommended_api": "chat-completions",
+            "go": {
+                "monthly_usage": {"go": 100, "go-plus": 200},
+                "training": false, "zdr": true, "limited_regions": false
+            }
+        }, {
+            "id": "jev-1.14", "name": "Decision fixture", "type": "decision"
+        }]);
+        let models = catalog_entries(entries.as_array().unwrap(), &|_, _| None, true).unwrap();
+        let model = models.iter().find(|model| model.id == "deepseek-v4.1-flash").unwrap();
+        assert_eq!(model.model_type.as_deref(), Some("chat"));
+        assert!(model.is_chat());
+        assert_eq!(model.context_length, Some(1_000_000));
+        assert_eq!(model.max_output_tokens, Some(384_000));
+        assert_eq!(model.reasoning_efforts, ["low", "high", "max"]);
+        assert_eq!(model.supports_reasoning, Some(true));
+        assert_eq!(model.supports_tools, Some(true));
+        assert_eq!(model.supports_vision, Some(true));
+        assert_eq!(model.supports_pdf, Some(true));
+        assert_eq!(model.supports_structured_output, Some(true));
+        assert!(model.supports("max_tokens") && model.supports("temperature"));
+        assert!(model.supports("reasoning_effort"));
+        assert_eq!(model.recommended_api.as_deref(), Some("chat-completions"));
+        assert_eq!(model.reasoning_field("chat-completions"), Some("reasoning_content"));
+        assert_eq!(model.api["chat-completions"].base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        let go = model.go.as_ref().unwrap();
+        assert_eq!(go.monthly_usage["go"], 100);
+        assert_eq!((go.training, go.zdr, go.limited_regions), (Some(false), Some(true), Some(false)));
+        let decision = models.iter().find(|model| model.id == "jev-1.14").unwrap();
+        assert!(!decision.is_chat());
+    }
+
+    #[test]
+    fn modality_inputs_accept_bare_families_and_mime_types() {
+        let entries = json!([
+            {"id":"mime","modalities":{"input":["text","image/png","application/pdf"]}},
+            {"id":"bare","modalities":{"input":["text","image","pdf"]}}
+        ]);
+        let models = catalog_entries(entries.as_array().unwrap(), &|_, _| None, true).unwrap();
+        for id in ["mime", "bare"] {
+            let model = models.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.supports_vision, Some(true), "{id}");
+            assert_eq!(model.supports_pdf, Some(true), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn go_discovery_surfaces_entitlement_errors_verbatim() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        for (status, body, expected) in [
+            (
+                StatusCode::FORBIDDEN,
+                json!({"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}),
+                "OpenCode Go subscription required.",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"message":"This model isn't included in OpenCode Go"}}),
+                "This model isn't included in OpenCode Go",
+            ),
+        ] {
+            let app = Router::new().route("/v1/models", get(move || {
+                let body = body.clone();
+                async move { (status, Json(body)) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = discover(Config {
+                base_url: format!("http://{address}"),
+                model: String::new(),
+                api_key: "go-fixture-key".into(),
+                kind: crate::ProviderKind::OpenCodeGo,
+                ..Default::default()
+            }).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(expected), "{error}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_auth_failure_never_enters_the_inference_fallback_path() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let app = Router::new().route("/v1/models", get(|| async { StatusCode::UNAUTHORIZED }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = discover(Config {
+            base_url: format!("http://{address}/v1"),
+            model: "m".into(),
+            api_key: "fixture-key".into(),
+            ..Default::default()
+        }).await.unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 401"));
+        assert!(!crate::provider::can_fallback(&error),
+            "discovery auth failure must not make inference switch models");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn go_discovery_uses_v1_models_with_bearer_auth() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        let app = Router::new().route("/v1/models", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer go-fixture-key");
+            Json(json!({"object":"list","data":[{
+                "id":"kimi-k3","name":"Kimi K3","type":"chat",
+                "limit":{"context":262144,"output":1048576},
+                "recommended_api":"chat-completions"
+            }]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let catalog = discover(Config {
+            base_url: format!("http://{address}"),
+            model: String::new(),
+            api_key: "go-fixture-key".into(),
+            kind: crate::ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, "kimi-k3");
+        assert_eq!(catalog[0].max_output_tokens, Some(1_048_576));
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod opencode_go_usage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn go_usage_reads_the_three_meters_with_bearer_auth() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        let app = Router::new().route("/v1/usage", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer go-fixture-key");
+            Json(json!({"usage":{
+                "rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},
+                "weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"},
+                "monthly":{"status":"ok","percent":50,"resetsAt":"2026-12-01T00:00:00.000Z"}
+            }}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let usage = opencode_go_usage(Config {
+            base_url: format!("http://{address}"),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: crate::ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(usage.rolling.as_ref().unwrap().percent, Some(30.0));
+        assert!(!usage.rolling.as_ref().unwrap().limited());
+        assert!(usage.weekly.as_ref().unwrap().limited());
+        assert_eq!(usage.weekly.as_ref().unwrap().percent, Some(100.0));
+        assert_eq!(usage.monthly.as_ref().unwrap().resets_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn go_usage_keeps_entitlement_errors_final() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let app = Router::new().route("/v1/usage", get(|| async {
+            (StatusCode::FORBIDDEN, Json(json!({"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}})))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = opencode_go_usage(Config {
+            base_url: format!("http://{address}"),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: crate::ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }).await.unwrap_err();
+        assert!(format!("{error:#}").contains("OpenCode Go subscription required."), "{error:#}");
+        server.abort();
+    }
+    #[test]
+    fn native_catalog_entries_keep_every_model_field() {
+        let long_name = "n".repeat(2_048);
+        let entries = vec![
+            json!({
+                "id": "native-model",
+                "display_name": "Native Model",
+                "type": "chat",
+                "recommended_api": "responses",
+                "api": {"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1", "compatibility": {"reasoning_field": "reasoning_content"}}},
+                "go": {"monthly_usage": {"go": 3}, "training": true, "zdr": false, "limited_regions": true},
+                "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high"]}, "temperature": true, "tools": {"supported": true}, "structured_output": true},
+                "modalities": {"input": ["text", "image/png", "application/pdf"]},
+                "family": "kimi",
+                "context_window": 200_000,
+                "max_output_tokens": 8_192,
+                "supported_parameters": ["temperature"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }),
+            json!({
+                "id": "boundary-model",
+                "display_name": long_name,
+                "type": "c".repeat(64),
+                "recommended_api": "r".repeat(64),
+                "family": "f".repeat(128)
+            }),
+            json!({
+                "id": "effort-model",
+                "capabilities": {"reasoning": {"effort": ["minimal", "high"]}}
+            }),
+            json!({
+                "id": "levels-model",
+                "capabilities": {"reasoning": {"supported": true}},
+                "supported_reasoning_levels": [{"effort": "low"}],
+                "max_output_tokens": 100,
+                "supported_parameters": ["max_tokens"]
+            }),
+        ];
+        let models = catalog_entries(&entries, &|_, _| None, true).unwrap();
+        let model = &models[0];
+        assert_eq!(model.id, "native-model");
+        assert_eq!(model.name, "Native Model");
+        assert_eq!(model.model_type.as_deref(), Some("chat"));
+        assert_eq!(model.recommended_api.as_deref(), Some("responses"));
+        let api = model.api.get("responses").unwrap();
+        assert_eq!(api.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(api.compatibility.reasoning_field.as_deref(), Some("reasoning_content"));
+        let go = model.go.as_ref().unwrap();
+        assert_eq!(go.monthly_usage.get("go"), Some(&3));
+        assert_eq!((go.training, go.zdr, go.limited_regions), (Some(true), Some(false), Some(true)));
+        assert_eq!(model.supports_vision, Some(true));
+        assert_eq!(model.supports_pdf, Some(true));
+        assert_eq!(model.supports_structured_output, Some(true));
+        assert_eq!(model.supports_tools, Some(true));
+        assert_eq!(model.supports_reasoning, Some(true));
+        assert_eq!(model.model_family.as_deref(), Some("kimi"));
+        assert_eq!(model.reasoning_efforts, ["low", "high"]);
+        assert_eq!(model.context_length, Some(200_000));
+        assert_eq!(model.max_output_tokens, Some(8_192));
+        assert_eq!(model.supported_parameters, ["temperature", "reasoning_effort", "max_tokens"]);
+        assert!(model.free);
+
+        let boundary = &models[1];
+        assert_eq!(boundary.name, "boundary-model");
+        assert_eq!(boundary.model_type, None);
+        assert_eq!(boundary.recommended_api, None);
+        assert_eq!(boundary.model_family, None);
+        assert_eq!(boundary.supports_vision, None);
+
+        assert_eq!(models[2].supports_reasoning, Some(true));
+        assert_eq!(models[3].supports_reasoning, Some(true));
+        assert_eq!(models[3].supported_parameters, ["max_tokens", "reasoning"]);
+    }
+
+    #[test]
+    fn filling_a_native_route_preserves_an_explicit_protocol() {
+        let mut options = GenerationOptions::default();
+        options.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+        });
+        assert_eq!(options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(options.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(options.reasoning_efforts, ["low", "high"]);
+
+        let mut same = GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        };
+        same.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["max".into()],
+        });
+        assert_eq!(same.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(same.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(same.reasoning_efforts, ["max"]);
+
+        let mut different = GenerationOptions {
+            api_protocol: Some("messages".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
+            reasoning_field: Some("thinking".into()),
+            reasoning_efforts: vec!["low".into()],
+            ..Default::default()
+        };
+        different.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["high".into()],
+        });
+        assert_eq!(different.api_protocol.as_deref(), Some("messages"));
+        assert_eq!(different.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(different.reasoning_field.as_deref(), Some("thinking"));
+        assert_eq!(different.reasoning_efforts, ["low"]);
+
+        different.fill_native_route(&NativeRoute::default());
+        assert_eq!(different.api_protocol.as_deref(), Some("messages"));
+        assert_eq!(different.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(different.reasoning_field.as_deref(), Some("thinking"));
+        assert_eq!(different.reasoning_efforts, ["low"]);
+    }
+
+    #[test]
+    fn the_go_limit_cache_expires_at_the_ttl_boundary() {
+        let now = std::time::Instant::now();
+        assert!(cached_go_limit_is_fresh(now, now));
+        assert!(cached_go_limit_is_fresh(now, now + GO_LIMIT_TTL - std::time::Duration::from_millis(1)));
+        assert!(!cached_go_limit_is_fresh(now, now + GO_LIMIT_TTL));
+    }
+
+    #[tokio::test]
+    async fn read_catalog_reads_an_authoritative_listing() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route("/v1/models", get(|| async {
+            Json(json!({"data": [{"id": "model-a", "display_name": "Model A"}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = reqwest::Client::new().get(format!("http://{address}/v1/models"));
+        let models = read_catalog(request, |_, _| None).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "model-a");
+        assert_eq!(models[0].name, "Model A");
+
+        let empty = Router::new().route("/v1/models", get(|| async { Json(json!({"data": []})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, empty).await.unwrap() });
+        let request = reqwest::Client::new().get(format!("http://{address}/v1/models"));
+        assert!(read_catalog(request, |_, _| None).await.unwrap().is_empty());
+        server.abort();
+    }
+
 }

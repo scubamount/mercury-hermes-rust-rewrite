@@ -199,7 +199,7 @@ pub(super) fn voice_view(state: &State, dark: bool) -> Element<'_, Message> {
         .spacing(10).align_y(Alignment::Center);
     let mut body = column![settings::card(vec![
         settings::card_row("Read replies aloud", "Speak each reply when it finishes.", settings::switch(state.voice.auto_read, |on| act(Action::AutoRead(on)), dark), dark),
-        settings::card_row("Wake word", "Listen for “hey Hermes” while its window is open.", settings::switch(state.voice.wake_word, |on| act(Action::WakeWord(on)), dark), dark),
+        settings::card_row("Wake word", "Listen for the configured wake phrase while its window is open.", settings::switch(state.voice.wake_word, |on| act(Action::WakeWord(on)), dark), dark),
         settings::card_row("Speaking speed", "How fast replies are read.", speed.into(), dark),
         settings::card_row("Language", "A locale such as en-US; empty follows the system.", field("System", &state.voice.locale, Action::Locale).width(160).into(), dark),
     ], dark)].spacing(16);

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams"]
+members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"
@@ -9,7 +9,7 @@ edition = "2024"
 version = "0.2.0"
 
 [workspace.dependencies]
-reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "0e554a5879c65ed90529bb162b073882e7e760bb" }
+reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "e9fefc5e3d525aba4de6cf1179351962bf6a440e" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 async-channel = "2"
@@ -18,6 +18,25 @@ tokio-util = "0.7"
 [profile.dev]
 debug = 0
 incremental = false
+
+# Mutation testing (CI's "Changed code is tested"): rebuilds one crate per mutant, so keep
+# incremental compilation on there even though plain dev builds turn it off.
+[profile.mutants]
+inherits = "dev"
+incremental = true
+
+# Keep real-model neural speech fixtures practical for each mutation.
+[profile.mutants.package.candle-core]
+opt-level = 2
+
+[profile.mutants.package.candle-nn]
+opt-level = 2
+
+[profile.mutants.package.candle-transformers]
+opt-level = 2
+
+[profile.mutants.package.rustfft]
+opt-level = 2
 
 [profile.release]
 strip = true
@@ -35,3 +54,5 @@ davey = { path = "vendor/davey" }
 openmls_basic_credential = { path = "vendor/openmls-basic-credential" }
 openmls_rust_crypto = { path = "vendor/openmls-rust-crypto" }
 songbird = { path = "vendor/songbird" }
+# Iced software renderer fixes for partial redraws. See vendor/ICED-SOFTWARE-RENDERER-PATCHES.md.
+iced_tiny_skia = { path = "vendor/iced-tiny-skia" }

@@ -509,12 +509,12 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
     let active = list.iter().filter(|s| s.status == "running" || s.status == "queued").count();
     let failed = list.iter().filter(|s| s.status == "failed").count();
     col = col.push(text(format!("{} agents{}{}", list.len(), if active > 0 { format!(" · {active} active") } else { String::new() }, if failed > 0 { format!(" · {failed} failed") } else { String::new() })).size(11).color(p.muted));
-    let mut groups: Vec<&str> = list.iter().map(|s| s.delegation_id.as_str()).collect();
-    groups.dedup();
+    let mut seen = std::collections::HashSet::new();
+    let groups = list.iter().map(|s| s.delegation_id.as_str()).filter(|id| seen.insert(*id));
     let now = chrono::Utc::now().timestamp();
-    for (n, group) in groups.iter().enumerate() {
+    for (n, group) in groups.enumerate() {
         col = col.push(text(format!("DELEGATION {}", n + 1)).size(10).font(medium()).color(p.muted));
-        for agent in list.iter().filter(|s| s.delegation_id == *group) {
+        for agent in list.iter().filter(|s| s.delegation_id == group) {
             let (glyph, color) = match agent.status.as_str() {
                 "completed" => ("check", Color::from_rgb8(0x1f, 0x8a, 0x65)),
                 "failed" => ("error", Color::from_rgb8(0xd1, 0x43, 0x43)),
@@ -537,7 +537,9 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
             if !agent.preview.is_empty() && agent.status == "running" { card = card.push(text(short(&agent.preview, 220)).size(11).color(p.muted)); }
             if open {
                 if let Some(summary) = &agent.summary { card = card.push(container(text(summary.clone()).size(12)).padding(8).width(Fill).style(move |_| ui::panel(p.secondary, 4.0, None))); }
-                if let Ok(history) = hermes_engine::read_history(&agent.session_dir) {
+                if !app.chat.is_remote() && !agent.session_dir.as_os_str().is_empty()
+                    && let Ok(history) = hermes_engine::read_history(&agent.session_dir)
+                {
                     for entry in history.turns.iter().flat_map(|t| &t.entries) {
                         let line = match entry {
                             Entry::Assistant { calls, .. } if !calls.is_empty() => calls.iter().map(|c| format!("→ {}", c.name)).collect::<Vec<_>>().join("  "),
@@ -552,4 +554,57 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
         }
     }
     col.into()
+}
+
+#[cfg(test)]
+#[test]
+fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_history() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+    use hermes_engine::{ConversationWriter, History, Status, Turn, subagents::Progress};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let profile = tempfile::tempdir().unwrap();
+        let (writer, _) = ConversationWriter::open(profile.path()).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn {
+            attachments: vec![], prompt: "Local task".into(), context: String::new(),
+            model: "fixture".into(), status: Status::Complete,
+            entries: vec![Entry::Tool {
+                id: "step".into(), name: "local-fixture-tool".into(), approved: true,
+                result: "done".into(), content: None,
+            }],
+        });
+        writer.save(&history).unwrap();
+        drop(writer);
+        let row = |batch: &str, id: &str| Progress {
+            delegation_id: batch.into(), id: id.into(), goal: id.into(),
+            task_count: 1, status: "completed".into(), ..Default::default()
+        };
+        let mut first = row("a", "First task");
+        first.session_dir = profile.path().into();
+        let rows = vec![first, row("b", "Separate task"), row("a", "Later-started task")];
+        app.subagents = rows.clone();
+        app.subagent_open = Some("First task".into());
+        let visible = element_texts(spawn_tree(&app));
+        assert_eq!(visible.iter().filter(|line| line.starts_with("DELEGATION ")).count(), 2);
+        assert_eq!(visible.iter().filter(|line| line.as_str() == "First task").count(), 1);
+        let position = |text: &str| visible.iter().position(|line| line == text).unwrap();
+        assert!(position("First task") < position("Later-started task"));
+        assert!(position("Later-started task") < position("DELEGATION 2"));
+        assert!(position("DELEGATION 2") < position("Separate task"));
+        assert!(visible.iter().any(|line| line.contains("local-fixture-tool")));
+
+        let origin = "https://untrusted.example";
+        use crate::connections::{Action, Mode};
+        let _ = app.update(Message::Connection(Action::Mode(Mode::Remote)));
+        let _ = app.update(Message::Connection(Action::Url(origin.into())));
+        let _ = app.update(Message::Connection(Action::Token("fixture-token".into())));
+        let _ = app.update(Message::Connection(Action::Save));
+        assert!(app.chat.is_remote());
+        app.subagents = rows;
+        app.subagent_open = Some("First task".into());
+        let visible = element_texts(spawn_tree(&app));
+        assert!(visible.iter().all(|line| !line.contains("local-fixture-tool")));
+    });
 }

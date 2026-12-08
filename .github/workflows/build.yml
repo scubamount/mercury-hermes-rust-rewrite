@@ -38,15 +38,39 @@ jobs:
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse "$HEAD_SHA^" 2>/dev/null || git hash-object -t tree /dev/null)
           fi
-          scripts/check-rust-only.sh "$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")" "$HEAD_SHA" "$BRANCH"
+          base=$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          scripts/check-rust-only.sh "$base" "$HEAD_SHA" "$BRANCH"
+      # The code-size ratchet from stock Hermes, for Rust: files stay under 2,000 lines, and one
+      # already over may only shrink (scripts/check-rust-size.sh).
+      - name: Check no Rust file grows past 2,000 lines
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/check-rust-size.sh "$BASE" "$HEAD_SHA"
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
+    outputs:
+      mutation-shards: ${{ steps.mutations.outputs.shards }}
+      macos: ${{ steps.platforms.outputs.macos }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # A pull request builds on macOS only when it touches something macOS builds differently
+      # (scripts/needs-macos.sh). Main and tags always do, so every release is built on macOS.
+      - name: Decide whether this change needs the macOS build
+        id: platforms
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            macos=$(scripts/needs-macos.sh HEAD^1 HEAD)
+          else
+            macos=true
+          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
       - run: rustup update stable && rustup component add clippy
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
@@ -61,12 +85,41 @@ jobs:
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - run: cargo clippy --locked --workspace --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious
-      - run: cargo install cargo-audit --locked --version 0.22.0
+      - name: Install cargo-audit 0.22.0 (prebuilt, checksum pinned)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/audit.tgz" https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.0/cargo-audit-x86_64-unknown-linux-gnu-v0.22.0.tgz
+          echo "210d47f963a3570bd47645c983893bdbcb562a0cbc440d8b0aafc250bfefe118  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" --strip-components=1 cargo-audit-x86_64-unknown-linux-gnu-v0.22.0/cargo-audit
+          mv "$RUNNER_TEMP/cargo-audit" ~/.cargo/bin/
       - run: cargo audit
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
+      - name: Prepare the PR mutation diff
+        if: github.event_name == 'pull_request'
+        run: |
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then scripts/install-cargo-mutants.sh; fi
+      - name: Size mutation jobs for this change
+        if: github.event_name == 'pull_request'
+        id: mutations
+        shell: bash
+        run: |
+          count=0
+          if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then
+            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json > "$RUNNER_TEMP/list.json"
+            # Version 27 exits successfully without printing JSON when the diff selects no mutants.
+            if [[ -s "$RUNNER_TEMP/list.json" ]]; then
+              count=$(jq -e 'arrays | length' "$RUNNER_TEMP/list.json")
+            fi
+          fi
+          jobs=$(( (count + 15) / 16 ))
+          if (( jobs > 8 )); then jobs=8; fi
+          shards=$(jq -cn --argjson n "$jobs" '[range($n) | "\(.)/\($n)"]')
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          printf 'Mutations selected = %s, jobs requested = %s\n' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
+    needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -74,6 +127,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bot-screen
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
           sudo apt-get update && sudo apt-get install -y
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
@@ -81,11 +139,16 @@ jobs:
           dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - run: cargo test --locked -p hermes-engine bot_desktop -- --include-ignored
+  # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
+    # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
+    # reports alone: one producer, whether macOS was built or not needed.
+    name: ${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
+    needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: ${{ fromJSON(needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -97,6 +160,10 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true # a cache written by a pull request must not reach a release build
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -124,6 +191,12 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - if: runner.os == 'Linux'
+        name: Run native voice tests with neural speech fixtures
+        run: |
+          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
+          MERCURY_TEST_WHISPER_MODEL="$RUNNER_TEMP/whisper-base-q8" RAYON_NUM_THREADS=2 \
+            cargo test --locked --profile mutants -p mercury-native-speech --lib
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
@@ -177,6 +250,67 @@ jobs:
             composer-shell-*.json
             composer-classifier-*.json
           if-no-files-found: ignore
+      - name: Fetch Herdr Zig dependencies
+        if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          # Use the Ghostty checkout and package hashes selected by Cargo.lock.
+          rust_host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          ghostty_dir=$(
+            cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
+              --features hermes-cliproxyapi-launcher/embedded-herdr |
+            python -c '
+          import json
+          from pathlib import Path
+          import sys
+
+          (crate,) = (package for package in json.load(sys.stdin)["packages"] if package["name"] == "ghostty-vt")
+          ghostty = Path(crate["manifest_path"]).parents[2] / "vendor" / "ghostty"
+          print(ghostty.as_posix(), end="")
+          '
+          )
+          cd "$ghostty_dir"
+
+          # Zig reuses the verified non-lazy dependencies in this checkout's zig-pkg directory.
+          python - "$RUNNER_TEMP/zig-prefetch" <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import time
+
+          # Codeberg's archives can stall while the same Git commit is reachable.
+          # Zig still uses the package hash from the unchanged Ghostty manifest.
+          translate_c = Path("pkg/translate-c/build.zig.zon")
+          manifest = translate_c.read_text(encoding="utf-8") if translate_c.is_file() else ""
+          pin = re.search(
+              r'\.url\s*=\s*"https://codeberg\.org/vancluever/translate-c/archive/([0-9a-f]{40})\.tar\.gz"',
+              manifest,
+          )
+          if pin:
+              git_url = f"git+https://codeberg.org/vancluever/translate-c.git#{pin[1]}"
+              try:
+                  subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
+              except subprocess.TimeoutExpired:
+                  print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
+
+          fetch = ["zig", "build", "--fetch=needed", "--cache-dir", sys.argv[1]]
+          # Five attempts and 150 seconds of backoff must fit inside the step timeout.
+          attempt_timeout = 75
+          for attempt in range(1, 6):
+              try:
+                  if subprocess.run(fetch, timeout=attempt_timeout).returncode == 0:
+                      sys.exit(0)
+              except subprocess.TimeoutExpired:
+                  print(f"Herdr Zig dependency fetch attempt {attempt} timed out after {attempt_timeout} seconds.", flush=True)
+              if attempt < 5:
+                  delay = 10 * 2 ** (attempt - 1)
+                  print(f"Retrying Herdr Zig dependency fetch in {delay} seconds.", flush=True)
+                  time.sleep(delay)
+          print("::error::Herdr Zig dependency fetch failed after five attempts.", flush=True)
+          sys.exit(1)
+          PY
       # Signing is optional: without these secrets (forks, pull requests) packages are unsigned.
       - name: Import signing certificates
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -211,13 +345,19 @@ jobs:
             base64 -d <<< "$WINDOWS_PFX" > "$RUNNER_TEMP/signing.pfx"
             { echo "WINDOWS_CERTIFICATE=$(cygpath -w "$RUNNER_TEMP/signing.pfx")"; echo "WINDOWS_CERTIFICATE_PASSWORD=$WINDOWS_PFX_PASSWORD"; } >> "$GITHUB_ENV"
           fi
+      # macOS and Windows package and smoke-test on main and tags; a pull request packages on Linux only.
       - if: runner.os == 'Linux'
+        env:
+          # A pull request packages only to smoke-test it: the dev build reuses the test step's crates
+          # (about 2 minutes instead of a 20-minute release build). Main and tags ship release builds.
+          PACKAGE_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
         run: scripts/package-linux.sh
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/package-windows.ps1
-      - if: runner.os == 'macOS'
+      - if: runner.os == 'macOS' && github.event_name != 'pull_request'
         run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Hermes.app dist/Hermes-macOS.zip
       - name: Verify release license and source notices
+        if: runner.os == 'Linux' || github.event_name != 'pull_request'
         shell: bash
         run: |
           shopt -s nullglob
@@ -227,9 +367,9 @@ jobs:
         run: |
           sudo apt-get install -y ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Hermes-linux-x86_64.tar.gz dist/smoke-linux.png
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/smoke-windows.ps1 dist/Hermes-windows-AMD64.zip dist/smoke-windows.png
-      - if: runner.os == 'macOS'
+      - if: runner.os == 'macOS' && github.event_name != 'pull_request'
         run: scripts/smoke-macos.sh dist/Hermes.app dist/smoke-macos.png
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -237,7 +377,8 @@ jobs:
           name: smoke-${{ runner.os }}
           path: dist/smoke-*.png
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Hermes-${{ runner.os }}
           path: |
@@ -251,38 +392,61 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.shard }}/4)
-    if: github.event_name == 'pull_request'
+    name: Changed code is tested (${{ matrix.shard }})
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.lint.outputs.mutation-shards != '' &&
+      needs.lint.outputs.mutation-shards != '[]'
+    needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJSON(needs.lint.outputs.mutation-shards) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - run: rustup update stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The linked WhatsApp tests run the bridge under Bun, which is not preinstalled.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          shared-key: mutants
-          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          bun-version: 1.4.5
+          no-cache: true # a cache written by a pull request must not reach a release build
       - run: >
           sudo apt-get update && sudo apt-get install -y
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
-      - run: cargo install cargo-mutants --locked --version 27.1.0
+      - run: scripts/install-cargo-mutants.sh
+      # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
+      # the host the engine tests spawn and point them at it from the copy.
+      - run: cargo build --locked -p hermes-python-host
+      - name: Provision the pinned native voice model for mutation tests
+        run: |
+          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
+          echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
       - name: Break each changed line and require a test to notice
         env:
           SHARD: ${{ matrix.shard }}
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
         run: |
           # Match the line numbers in the PR merge commit checked out above.
           git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
-          if [[ ! -s "$RUNNER_TEMP/pr.diff" ]]; then echo "No Rust source changed."; exit 0; fi
-          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle --timeout-multiplier 3 --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP" -- --locked
+          test -s "$RUNNER_TEMP/pr.diff"
+          # Engine tests discover the bundled host next to their binaries. Build it in each
+          # isolated mutation checkout, even when none of the mutations are in the host crate.
+          # A mutation can make several delivery fixtures exhaust their bounded waits. Give the
+          # harness enough time to report those failures before cargo-mutants stops it.
+          # The mutants profile keeps incremental builds on: each mutant rebuilds one crate, and the
+          # dev profile's from-scratch crate builds made that most of a shard's time. Round-robin
+          # spreads the mutants evenly, so no shard is the long pole.
+          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
+            --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
+            --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
+            --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
       - if: failure()
         name: List the changes no test noticed
         run: |
@@ -294,31 +458,71 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-${{ matrix.shard }}
+          name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
+  # The only producer of the required `build (macos-15)` check. It passes when the macOS build
+  # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
+  build-macos:
+    name: build (macos-15)
+    needs: [lint, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - env:
+          LINT: ${{ needs.lint.result }}
+          NEEDED: ${{ needs.lint.outputs.macos }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [[ "$LINT" != success ]]; then
+            echo "::error::lint did not pass, so nothing was built on macOS."
+            exit 1
+          fi
+          if [[ "$NEEDED" == false ]]; then
+            echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
+            --jq '.jobs[] | select(.name == "macOS build") | .conclusion')
+          echo "macOS build: ${result:-did not run}"
+          [[ "$result" == success ]]
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: Build passed
     if: always()
-    needs: [lint, build, rust-only, bot-screen, mutants]
+    needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
           MUTANTS: ${{ needs.mutants.result }}
+          SHARDS: ${{ needs.lint.outputs.mutation-shards }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           echo "Job results: $RESULTS"
-          # The mutation job runs only on pull requests, so it may be skipped elsewhere and nowhere else.
-          if [[ "$PULL_REQUEST" != true && "$MUTANTS" == skipped ]]; then RESULTS="${RESULTS/skipped/success}"; fi
+          if [[ "$PULL_REQUEST" == true && -z "$SHARDS" ]]; then
+            echo "::error::Pull request mutation discovery produced no shard plan."
+            exit 1
+          fi
+          if [[ "$MUTANTS" == skipped && ( "$PULL_REQUEST" != true || "$SHARDS" == '[]' ) ]]; then
+            RESULTS="${RESULTS/skipped/success}"
+          fi
           for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
   # A version tag publishes that release; every merge to main publishes `v<version>-main.<run>` as
   # a pre-release, which the app's update button offers (it lists pre-releases too).
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Build passed already handles the expected skip of the PR-only mutation job.
+    if: >-
+      ${{ !cancelled() && needs.build-passed.result == 'success' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     needs: [build-passed]
     runs-on: ubuntu-24.04
     timeout-minutes: 60

@@ -131,6 +131,10 @@ pub(crate) struct PromptSnapshot {
     pub(crate) system: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) host_system: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) plugin_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) plugin_references: Vec<crate::plugins::contributions::PinnedReference>,
     pub(crate) tools: Vec<Value>,
     #[serde(default)]
     pub(crate) owners: BTreeMap<String, String>,
@@ -716,9 +720,9 @@ mod storage_tests {
         assert!(!store.saved.lock().unwrap().db.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'conversation_prompt_snapshots')", [], |row| row.get::<_, bool>(0),
         ).unwrap());
-        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
         assert_eq!(store.pin_prompt_snapshot("native", snapshot.clone()).unwrap(), snapshot);
-        let other = PromptSnapshot { system: "other".into(), host_system: None, tools: vec![], owners: BTreeMap::new() };
+        let other = PromptSnapshot { system: "other".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
         assert_eq!(store.pin_prompt_snapshot("native", other.clone()).unwrap(), snapshot);
         store.pin_prompt_snapshot("child", other.clone()).unwrap();
         {
@@ -764,7 +768,7 @@ mod storage_tests {
         history.turns.push(Turn { status: Status::Complete, ..running("answer") });
         let authority = json!({"version":1,"receipts":[{"id":"first"},{"id":"second"}]});
         store.commit(Some(&history), &authority).unwrap();
-        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, tools: vec![], owners: BTreeMap::new() };
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
         store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
         store.pin_prompt_snapshot("child", snapshot).unwrap();
         history.summary = Some(Summary { through: 1, text: "compressed".into(), compressions: 1 });

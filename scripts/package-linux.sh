@@ -17,13 +17,17 @@ if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
 $python_settings
 EOF
 fi
-cargo build --locked --release -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
-cargo build --locked --release -p hermes-python-host
+# Releases build optimized. A pull request only smoke-tests the package, so CI sets PACKAGE_PROFILE=dev
+# there: that reuses every crate its tests just compiled instead of building the release from scratch.
+profile=${PACKAGE_PROFILE:-release}
+cargo build --locked --profile "$profile" -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo build --locked --profile "$profile" -p hermes-python-host
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
+case $profile in dev) out=debug ;; *) out=$profile ;; esac
 stage="$build/Hermes"
 install -d "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/licenses/hermes"
-install -m755 "$target/release/hermes-cliproxyapi-desktop" "$stage/bin/hermes"
-install -m755 "$target/release/hermes-python-host" "$stage/bin/"
+install -m755 "$target/$out/hermes-cliproxyapi-desktop" "$stage/bin/hermes"
+install -m755 "$target/$out/hermes-python-host" "$stage/bin/"
 scripts/bundle-python.sh "$PYO3_PYTHON" "$stage/lib/hermes/python"
 "$PYO3_PYTHON" scripts/stage-whatsapp-bridge.py "$stage/share/hermes/whatsapp-bridge"
 "$stage/bin/hermes-python-host" --version | grep -q " $stage/lib/hermes/python\$" || { echo "hermes-python-host does not run the bundled Python" >&2; exit 1; }

@@ -85,6 +85,7 @@ pub struct ProfileSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
     pub delegation_fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
+    pub delegation: crate::subagents::DelegationSettings,
     pub memory_provider: MemoryProvider,
     pub memory_provider_revision: u64,
     /// Reserve this profile's HTTP MCP connector for the External memory setting.
@@ -112,6 +113,8 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
+    pub mcp_server_settings: BTreeMap<String, McpServerSettings>,
     pub personality: String,
     pub timezone: String,
     pub default_directory: Option<PathBuf>,
@@ -146,11 +149,34 @@ pub struct MemoryEmbedding {
     pub endpoint_id: String,
     pub dimensions: u32,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerSettings {
+    pub supports_parallel_tool_calls: bool,
+    pub sampling: McpCallbackSettings,
+    pub elicitation: McpCallbackSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpCallbackSettings {
+    pub enabled: bool,
+}
+
+impl Default for McpCallbackSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+        mcp_server_settings: BTreeMap::new(),
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
+        delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
 }
 impl ProfileSettings {
@@ -168,12 +194,18 @@ impl ProfileSettings {
         }
     }
     pub fn validate(&self)->Result<()>{
+        for url in self.mcp_server_settings.keys() {
+            let endpoint = crate::connector::validated(url)
+                .context("Invalid MCP server settings URL")?;
+            ensure!(endpoint.as_str() == url, "Use the canonical MCP server settings URL {endpoint}");
+        }
         if let Some(routes) = &self.fallback_providers {
             crate::fallback::validate(routes)?;
         }
         if let Some(routes) = &self.delegation_fallback_providers {
             crate::fallback::validate(routes)?;
         }
+        self.delegation.validate()?;
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");
         ensure!(self.timezone.is_empty() || self.timezone.parse::<chrono_tz::Tz>().is_ok(),"Enter an IANA timezone, for example Australia/Sydney");
@@ -187,6 +219,11 @@ impl ProfileSettings {
         ensure!((1..=100_000).contains(&self.tool_output_lines) && (32..=1_000_000).contains(&self.tool_output_line_length),"Enter 1–100,000 output lines and 32–1,000,000 characters per line");
         ensure!((1..=36500).contains(&self.auto_archive_days),"Auto-archive requires a positive number of days (up to 36,500)");
         Ok(())
+    }
+    pub(crate) fn allows_parallel_mcp(&self, url: &reqwest::Url) -> bool {
+        self.mcp_tools && self.mcp_server_settings.get(url.as_str()).is_some_and(|server| {
+            server.supports_parallel_tool_calls && !server.sampling.enabled && !server.elicitation.enabled
+        })
     }
     pub fn update(root:&Path, changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
         Self::update_locked(root, |previous| {

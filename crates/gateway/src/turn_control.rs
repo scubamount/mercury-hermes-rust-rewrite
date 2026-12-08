@@ -93,11 +93,7 @@ impl Shared {
                 .any(|receipt| receipt.status == "queued")
         {
             let mut next = view.authority.clone();
-            for receipt in &mut next.receipts {
-                if receipt.status == "queued" {
-                    receipt.status = "parked".into();
-                }
-            }
+            next.park_queued();
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
@@ -239,6 +235,7 @@ impl Shared {
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
+            view.clear_claim_failure_for(admission);
             view.revision += 1;
             result
         };

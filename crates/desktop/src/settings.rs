@@ -434,7 +434,7 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key","API keys",app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo] {
         content=content.push(button(row![text(preset.name()).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     content=content.push(super::models::endpoint_rows(app));
@@ -454,6 +454,28 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
+fn endpoint_heading(kind: hermes_engine::ProviderKind) -> &'static str {
+    if kind == hermes_engine::ProviderKind::CliProxyApi {
+        "CLIProxyAPI endpoint"
+    } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
+        "OpenCode Go endpoint"
+    } else {
+        "Local / custom endpoint"
+    }
+}
+
+fn endpoint_description(kind: hermes_engine::ProviderKind) -> &'static str {
+    if kind == hermes_engine::ProviderKind::CliProxyApi {
+        "Enter the proxy URL and its client API key, then discover its models."
+    } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
+        "OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."
+    } else {
+        "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
+    }
+}
+
+fn endpoint_inputs_editable(running: bool) -> bool { !running }
+
 fn endpoints(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
@@ -461,17 +483,9 @@ fn endpoints(app: &Hermes) -> Element<'_, Message> {
     let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
     let mut key=text_input("API key (optional)",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-    if !app.running {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-    let heading = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
-        "CLIProxyAPI endpoint"
-    } else {
-        "Local / custom endpoint"
-    };
-    let description = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
-        "Enter the proxy URL and its client API key, then discover its models."
-    } else {
-        "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
-    };
+    if endpoint_inputs_editable(app.running) {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
+    let heading = endpoint_heading(app.config.kind);
+    let description = endpoint_description(app.config.kind);
     let mut content=column![section_heading("globe",heading,app.dark),
         text(description).size(12).color(p.muted),
         super::models::endpoint_rows(app),
@@ -740,4 +754,26 @@ pub(super) fn quiet_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scro
     scrollable(content).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).margin(2)))
         .style(|theme: &iced::Theme, status| { let mut style = scrollable::default(theme, status);
             style.vertical_rail.scroller.background = Color { a: 0.14, ..theme.palette().text }.into(); style.vertical_rail.background = None; style })
+}
+
+#[cfg(test)]
+mod endpoint_text_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_inputs_are_editable_only_when_no_turn_is_running() {
+        assert!(endpoint_inputs_editable(false));
+        assert!(!endpoint_inputs_editable(true));
+    }
+
+    #[test]
+    fn endpoint_headings_and_descriptions_name_each_provider() {
+        use hermes_engine::ProviderKind;
+        assert_eq!(endpoint_heading(ProviderKind::CliProxyApi), "CLIProxyAPI endpoint");
+        assert_eq!(endpoint_heading(ProviderKind::OpenCodeGo), "OpenCode Go endpoint");
+        assert_eq!(endpoint_heading(ProviderKind::Auto), "Local / custom endpoint");
+        assert_eq!(endpoint_description(ProviderKind::CliProxyApi), "Enter the proxy URL and its client API key, then discover its models.");
+        assert!(endpoint_description(ProviderKind::OpenCodeGo).contains("Bearer auth"));
+        assert!(endpoint_description(ProviderKind::Auto).contains("OpenAI-compatible endpoint"));
+    }
 }

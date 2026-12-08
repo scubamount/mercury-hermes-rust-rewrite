@@ -399,7 +399,7 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
     )
     .unwrap();
     let service = GovernedService::open_fixture(
-        home.path().join("governance.sqlite3"),
+        shared.library.root().join("governance.sqlite3"),
         service_directory.path(),
         profile,
         HostHandoffKey::from_bytes(handoff),

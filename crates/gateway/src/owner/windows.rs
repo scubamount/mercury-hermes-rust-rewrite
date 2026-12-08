@@ -123,7 +123,7 @@ fn same_user(handle: HANDLE, server: bool) -> io::Result<()> {
     if process_identity(pid)? != process_identity(std::process::id())? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Foreign gateway control peer",
+            "Gateway control requires the same Windows account, sign-in session, and administrator setting as the profile owner",
         ));
     }
     Ok(())

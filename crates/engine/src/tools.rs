@@ -44,6 +44,7 @@ const MAX_CACHE_BYTES: usize = 8_388_608;
 pub struct Context {
     root: PathBuf,
     input_root: PathBuf,
+    profile_homes: crate::migration_files::ProfileHomes,
     dir: Arc<Dir>,
     observations: Arc<Mutex<VecDeque<Observation>>>,
     write_approved: bool,
@@ -87,6 +88,7 @@ impl Context {
         Ok(Self {
             root,
             input_root,
+            profile_homes: crate::migration_files::ProfileHomes::configured(),
             dir: Arc::new(dir),
             observations: Arc::new(Mutex::new(VecDeque::new())),
             write_approved: false,
@@ -117,6 +119,7 @@ impl Context {
     }
     pub fn with_checkpoints(&self, profile_root: &Path, enabled: bool, max_snapshots: usize) -> Result<Self> {
         let mut next = self.clone();
+        next.profile_homes.include(profile_root);
         next.checkpoints = if enabled { Some(crate::checkpoint::Store::open(profile_root, max_snapshots)?) } else { None };
         Ok(next)
     }
@@ -671,6 +674,7 @@ fn display(path: &Path) -> String {
 }
 
 fn check_path(context: &Context, path: &Path, allow_missing: bool) -> Result<()> {
+    ensure!(!context.profile_homes.contains_migration_file(&context.root.join(path)), "This file holds private backend migration data");
     let mut prefix = PathBuf::new();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
@@ -900,6 +904,10 @@ fn entries(context: &Context, path: &Path, budget: usize) -> Result<DirectoryEnt
             result.skipped += 1;
             continue;
         };
+        if context.profile_homes.contains_migration_file(&context.root.join(path).join(name)) {
+            result.skipped += 1;
+            continue;
+        }
         let metadata = match directory.symlink_metadata(name) {
             Ok(metadata) => metadata,
             Err(_) => {
@@ -1511,6 +1519,26 @@ mod tests {
 
     fn read(context: &Context, path: &str) -> Value {
         invoke("read_file", &json!({"path":path}), context).unwrap()
+    }
+
+    #[test]
+    fn file_tools_protect_only_profile_root_migration_state() {
+        let (dir, context) = workspace();
+        let profile = dir.path().join("profiles/selected");
+        std::fs::create_dir_all(&profile).unwrap();
+        let context = context.with_checkpoints(&profile, false, 1).unwrap().with_write_approval(true);
+        for folder in ["backend_migration", "profiles/other/backend_migration", "project/backend_migration"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("note"), "fixture").unwrap();
+        }
+        for path in ["backend_migration/note", "profiles/other/backend_migration/note"] {
+            assert!(invoke("read_file", &json!({"path":path}), &context).is_err());
+        }
+        assert!(invoke("write_file", &json!({"path":"profiles/selected/BACKEND_MIGRATION.JSON","content":"marker"}), &context).is_err());
+        let listing = invoke("list_directory", &json!({"path":"profiles/other"}), &context).unwrap();
+        assert!(listing["entries"].as_array().unwrap().is_empty());
+        assert_eq!(listing["skipped_entries"], 1);
+        assert!(read(&context, "project/backend_migration/note")["content"].as_str().unwrap().contains("fixture"));
     }
 
     #[test]

@@ -723,6 +723,20 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
             let conflicts=plugin["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
             let detail=issue.map(str::to_owned).or_else(||(!unsupported.is_empty()).then(||format!("Unsupported: {unsupported}"))).or_else(||(!conflicts.is_empty()).then(||format!("Command conflicts: {conflicts}"))).unwrap_or_else(||"Ready".into());
             statuses=statuses.push(row![text(title.to_owned()).size(12).width(180),text(detail).size(12).color(if issue.is_some(){Color::from_rgb8(0xd1,0x43,0x43)}else{p.muted})].spacing(10));
+            for contribution in plugin["contributions"].as_array().into_iter().flatten() {
+                let Some(key) = contribution["key"].as_str() else { continue };
+                let boundary = match contribution["activation"].as_str() {
+                    Some("now") => "Active now",
+                    Some("reload") => "Applies on plugin reload",
+                    Some("next_session") => "Applies to new chats",
+                    _ => continue,
+                };
+                let kind = contribution["kind"].as_str().unwrap_or("contribution").replace('_', " ");
+                statuses = statuses.push(row![
+                    text(format!("{kind} · {key}")).size(11).width(180),
+                    text(boundary).size(11).color(p.muted),
+                ].spacing(10));
+            }
         }
         col=col.push(container(statuses).padding(14).width(Fill).style(move |_|ui::panel(p.card,8.0,Some(p.border))));
     }
@@ -838,6 +852,28 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn plugin_runtime_view_describes_each_activation_boundary() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            app.capabilities.gateway_plugins = vec![json!({
+                "id":"fixture", "title":"Fixture",
+                "contributions":[
+                    {"kind":"command","key":"inspect","activation":"now"},
+                    {"kind":"provider","key":"route","activation":"reload"},
+                    {"kind":"context_reference","key":"guide","activation":"next_session"},
+                    {"kind":"tool","key":"unknown-fixture","activation":"unexpected"},
+                ],
+            })];
+            let rows = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(rows.iter().any(|row| row == "Active now"));
+            assert!(rows.iter().any(|row| row == "Applies on plugin reload"));
+            assert!(rows.iter().any(|row| row == "Applies to new chats"));
+            assert!(rows.iter().any(|row| row == "context reference · guide"));
+            assert!(rows.iter().all(|row| !row.contains("unknown-fixture")));
+        });
+    }
     #[test]
     fn name_sort_opens_the_full_skill_catalog() {
         let state = State { sort:Sort::Name, ..Default::default() };

@@ -31,7 +31,7 @@ pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
-    CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
+    CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
     ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
@@ -42,6 +42,11 @@ pub(super) struct ProviderForm {
     base_url: String,
     model: String,
     api_key: String,
+    kind: hermes_engine::ProviderKind,
+    protocol: Option<String>,
+    api_base_url: Option<String>,
+    reasoning_field: Option<String>,
+    reasoning_efforts: Vec<String>,
     has_key: bool,
     source: String,
     loading: bool,
@@ -64,9 +69,11 @@ pub(super) struct State {
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
-    signing_in: bool, confirm_reset: bool, handoff_uri: String,
+    signing_in: bool, confirm_reset: bool, pub(super) handoff_uri: String,
     pending_enrollment: Option<(String, String)>,
     cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
+    pub stock_profiles: Vec<super::remote::StockProfile>,
+    stock_profile: Option<String>,
     provider: ProviderForm, provider_revision: u64,
 }
 
@@ -125,6 +132,10 @@ fn migrate_token(root: &Path) -> Result<(), String> {
 }
 
 impl State {
+    pub fn stock_profile(&self) -> &str {
+        self.stock_profile.as_deref().unwrap_or("default")
+    }
+
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.
         let _ = migrate_token(root);
@@ -185,6 +196,7 @@ impl State {
             save_token(root, &self.draft_url, self.token.trim())?;
             self.token.clear();
             self.has_token = true;
+            self.clear_stock_profiles();
         }
         let config = Config {
             mode: self.selected_mode,
@@ -205,8 +217,15 @@ impl State {
         {
             std::thread::spawn(move || tunnel.close());
         }
+        if (&config.mode, &config.url) != (&self.config.mode, &self.config.url) {
+            self.clear_stock_profiles();
+        }
         self.config = config;
         Ok(())
+    }
+    fn clear_stock_profiles(&mut self) {
+        self.stock_profiles.clear();
+        self.stock_profile = None;
     }
     fn start_attempt(&mut self) -> uuid::Uuid {
         self.cancel_attempt();
@@ -276,9 +295,42 @@ async fn test_remote(url: String, token: String, tls_ca: String) -> Result<Strin
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
 }
 
+fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "base_url": form.base_url.trim(),
+        "model": form.model.trim(),
+        "kind": form.kind,
+    });
+    if form.kind.is_opencode_go() {
+        if let Some(protocol) = form.protocol.as_deref() {
+            body["protocol"] = serde_json::json!(protocol);
+        }
+        if let Some(api_base_url) = form.api_base_url.as_deref() {
+            body["api_base_url"] = serde_json::json!(api_base_url);
+        }
+        if let Some(reasoning_field) = form.reasoning_field.as_deref() {
+            body["reasoning_field"] = serde_json::json!(reasoning_field);
+        }
+        if !form.reasoning_efforts.is_empty() {
+            body["reasoning_efforts"] = serde_json::json!(form.reasoning_efforts);
+        }
+    }
+    if !form.api_key.trim().is_empty() {
+        body["api_key"] = serde_json::json!(form.api_key.trim());
+    }
+    body
+}
+
 fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
     form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
+    form.kind = serde_json::from_value(value["kind"].clone()).unwrap_or_default();
+    form.protocol = value["protocol"].as_str().map(str::to_owned);
+    form.api_base_url = value["api_base_url"].as_str().map(str::to_owned);
+    form.reasoning_field = value["reasoning_field"].as_str().map(str::to_owned);
+    form.reasoning_efforts = value["reasoning_efforts"].as_array()
+        .map(|efforts| efforts.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
     form.has_key = value["has_key"].as_bool().unwrap_or(false);
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
@@ -374,6 +426,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.cloud = Some(result);
         }
         Action::CloudLoaded(..) => changed = false,
+        Action::StockProfile(profile) => {
+            if state.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+                state.stock_profile = Some(profile);
+            }
+            return Task::none();
+        }
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
@@ -400,6 +458,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 Ok(()) => delete_token(&root, &url).and_then(|()| {
                     state.token.clear();
                     state.has_token = false;
+                    state.clear_stock_profiles();
                     state.save_selected(&root).map(|_| format!("Signed in to {url}."))
                 }),
                 Err(e) if e.starts_with("TEAM_REQUEST:") => {
@@ -415,7 +474,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let url = state.draft_url.clone();
             return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } }, move |r| Message::Connection(Action::GatewaySignedOut(url.clone(), r)));
         }
-        Action::GatewaySignedOut(_, result) => { changed = false; state.result = Some(result.map(|_| "Signed out of this gateway.".into())); }
+        Action::GatewaySignedOut(url, result) => {
+            changed = false;
+            if result.is_ok() && url.trim().trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') {
+                state.clear_stock_profiles();
+            }
+            state.result = Some(result.map(|_| "Signed out of this gateway.".into()));
+        }
         Action::CopyEnrollmentCode => {
             if let Some((url, code))=&state.pending_enrollment && url.trim().trim_end_matches('/')==state.config.url.trim().trim_end_matches('/') { return iced::clipboard::write(code.clone()); }
             return Task::none();
@@ -575,8 +640,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             }
         }
         Action::ProviderLoaded(..) => {}
-        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.result = None; }
-        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.result = None; }
+        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.protocol = None; state.provider.api_base_url = None; state.provider.reasoning_field = None; state.provider.reasoning_efforts.clear(); state.provider.result = None; }
+        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.protocol = None; state.provider.api_base_url = None; state.provider.reasoning_field = None; state.provider.reasoning_efforts.clear(); state.provider.result = None; }
         Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
         Action::ProviderSave => {
             let conn = match provider_connection {
@@ -590,10 +655,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
                 return Task::none();
             }
-            let mut body = serde_json::json!({"base_url": base_url, "model": model});
-            if !state.provider.api_key.trim().is_empty() {
-                body["api_key"] = serde_json::json!(state.provider.api_key.trim());
-            }
+            let body = provider_set_body(&state.provider);
             state.provider_revision = state.provider_revision.wrapping_add(1);
             let revision = state.provider_revision;
             state.provider.saving = true;
@@ -836,6 +898,39 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_mode_address_or_credential_resets_stock_profile_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut state = State::load(root);
+        let configured = Config { mode: Mode::Remote, url: "https://first.example".into(), ..state.config.clone() };
+        let profile = super::super::remote::StockProfile { name: "worker".into(), model: None };
+        state.install_config(root, configured.clone()).unwrap();
+        for config in [
+            Config { mode: Mode::Cloud, ..configured.clone() },
+            Config { url: "https://second.example".into(), ..configured.clone() },
+        ] {
+            state.install_config(root, configured.clone()).unwrap();
+            state.stock_profiles.push(profile.clone());
+            state.stock_profile = Some(profile.name.clone());
+            state.install_config(root, configured.clone()).unwrap();
+            assert_eq!(state.stock_profile(), "worker");
+            state.install_config(root, config).unwrap();
+            assert!(state.stock_profiles.is_empty());
+            assert_eq!(state.stock_profile(), "default");
+        }
+        state.install_config(root, configured.clone()).unwrap();
+        state.stock_profiles.push(profile);
+        state.stock_profile = Some("worker".into());
+        state.selected_mode = configured.mode;
+        state.draft_url = configured.url;
+        state.token = "fixture-token".into();
+        state.save_selected(root).unwrap();
+        assert!(state.stock_profiles.is_empty());
+        assert_eq!(state.stock_profile(), "default");
+        assert!(!super::super::remote::Route::selected(root, &state).unwrap().is_stock());
+    }
     #[test]
     fn pasted_credentials_are_bound_to_their_gateway() {
         let dir = tempfile::tempdir().unwrap();
@@ -958,6 +1053,61 @@ mod tests {
         assert!(state.save_selected(dir.path()).is_err());
         assert_eq!(state.config.mode, Mode::Local);
         assert!(state.config.url.is_empty());
+    }
+
+    #[test]
+    fn a_go_provider_save_carries_the_native_route_and_key() {
+        let form = ProviderForm {
+            base_url: " https://opencode.ai/inference/go ".into(),
+            model: " kimi-k3 ".into(),
+            api_key: " go-fixture-key ".into(),
+            kind: hermes_engine::ProviderKind::OpenCodeGo,
+            protocol: Some("responses".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        };
+        let body = provider_set_body(&form);
+        assert_eq!(body["base_url"], "https://opencode.ai/inference/go");
+        assert_eq!(body["model"], "kimi-k3");
+        assert_eq!(body["kind"], "opencode_go");
+        assert_eq!(body["protocol"], "responses");
+        assert_eq!(body["api_base_url"], "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(body["reasoning_field"], "reasoning_content");
+        assert_eq!(body["reasoning_efforts"], serde_json::json!(["low", "high"]));
+        assert_eq!(body["api_key"], "go-fixture-key");
+
+        let plain = ProviderForm { reasoning_efforts: vec![], api_key: String::new(), ..form };
+        let body = provider_set_body(&plain);
+        assert!(body.get("reasoning_efforts").is_none());
+        assert!(body.get("api_key").is_none());
+    }
+
+    #[test]
+    fn provider_status_loads_the_go_route_fields() {
+        let mut form = ProviderForm::default();
+        provider_status(&mut form, &serde_json::json!({
+            "base_url": "https://opencode.ai/inference/go",
+            "model": "kimi-k3",
+            "kind": "opencode_go",
+            "protocol": "responses",
+            "api_base_url": "https://opencode.ai/inference/go/openai/v1",
+            "reasoning_field": "reasoning_content",
+            "reasoning_efforts": ["low", "high", 7],
+            "has_key": true,
+            "source": "profile"
+        }), "Provider saved.");
+        assert_eq!(form.base_url, "https://opencode.ai/inference/go");
+        assert_eq!(form.model, "kimi-k3");
+        assert_eq!(form.kind, hermes_engine::ProviderKind::OpenCodeGo);
+        assert_eq!(form.protocol.as_deref(), Some("responses"));
+        assert_eq!(form.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(form.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(form.reasoning_efforts, ["low", "high"]);
+        assert!(form.has_key);
+        assert_eq!(form.source, "profile");
+        assert_eq!(form.result, Some(Ok("Provider saved.".into())));
     }
 }
 

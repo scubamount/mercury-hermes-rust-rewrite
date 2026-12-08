@@ -366,7 +366,7 @@ mod tests {
             }}));
         tokio::spawn(async move { axum::serve(listener,server).await.unwrap(); });
         let root=tempfile::tempdir().unwrap();
-        let route=remote::Route::Remote{origin:base,token:"fixture".into(),binding:"fixture".into(),tls_ca:None,tls_pin:None};
+        let route=remote::Route::Remote{origin:base,stock_base:None,token:"fixture".into(),binding:"fixture".into(),tls_ca:None,tls_pin:None};
         let config = hermes_engine::Config::default();
         let conn=remote::Connection::new(root.path().to_owned(),route,config);
         let result=conn.request_reason("teams.apply",json!({"request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":7,"changes":[{"kind":"assign_role","assignment":{"member":"m","role":"r","scope":"s"}}]})).await;

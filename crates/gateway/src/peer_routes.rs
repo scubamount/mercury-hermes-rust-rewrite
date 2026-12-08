@@ -380,6 +380,7 @@ impl Shared {
             || !view.approvals.is_empty()
             || !view.clarifications.is_empty()
             || session.processes.has_running_jobs()
+            || session.delegations.has_running_jobs()
             || lock(&session.member_controls)
                 .values()
                 .any(|controls| controls.has_running_jobs())

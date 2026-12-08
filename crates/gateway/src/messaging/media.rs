@@ -11,7 +11,6 @@ use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{
     future::Future,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -148,7 +147,8 @@ pub trait AudioService: Send + Sync {
     }
 }
 
-struct LocalAudio;
+#[derive(Default)]
+struct LocalAudio(hermes_engine::transcribe::Speech);
 
 impl AudioService for LocalAudio {
     fn transcribe<'a>(
@@ -157,15 +157,17 @@ impl AudioService for LocalAudio {
         wav: &'a [u8],
     ) -> AdapterFuture<'a, Result<String, GatewayError>> {
         Box::pin(async move {
-            if !hermes_engine::transcribe::available() {
-                return Err(GatewayError::Unsupported);
+            let samples = wav_pcm(wav, Some(16_000))?.chunks_exact(2)
+                .map(|word| i16::from_le_bytes([word[0], word[1]])).collect();
+            let token = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = token.clone().drop_guard();
+            let result = self.0.transcribe(profile.to_path_buf(), samples, String::new(), token).await;
+            match result {
+                Err(error) if error.is::<hermes_engine::transcribe::ModelUnavailable>() => {
+                    Err(GatewayError::Unsupported)
+                }
+                result => db(result),
             }
-            let mut recording = db(tempfile::Builder::new()
-                .suffix(".wav")
-                .tempfile_in(profile)
-                .map_err(Into::into))?;
-            db(recording.write_all(wav).map_err(Into::into))?;
-            db(hermes_engine::transcribe::transcribe(profile, recording.path(), None).await)
         })
     }
     fn synthesize<'a>(
@@ -187,7 +189,7 @@ impl ProfileAudio {
     pub(super) fn new(root: &Path, service: Option<Arc<dyn AudioService>>) -> Self {
         Self {
             root: root.to_owned(),
-            service: service.unwrap_or_else(|| Arc::new(LocalAudio)),
+            service: service.unwrap_or_else(|| Arc::new(LocalAudio::default())),
             active: tokio::sync::Mutex::new(()),
         }
     }
@@ -1317,6 +1319,10 @@ fn starts_with_phrase(text: &str, phrase: &str) -> bool {
 }
 
 fn validate_wav(bytes: &[u8], sample_rate: Option<u32>) -> Result<(), GatewayError> {
+    wav_pcm(bytes, sample_rate).map(|_| ())
+}
+
+fn wav_pcm(bytes: &[u8], sample_rate: Option<u32>) -> Result<&[u8], GatewayError> {
     let invalid = GatewayError::Invalid;
     if bytes.len() < 12
         || bytes.len() > MAX_FILE
@@ -1331,7 +1337,7 @@ fn validate_wav(bytes: &[u8], sample_rate: Option<u32>) -> Result<(), GatewayErr
     }
     let mut rest = &bytes[12..];
     let mut format = false;
-    let mut data = false;
+    let mut data = None;
     while !rest.is_empty() {
         let header = rest.get(..8).ok_or(invalid)?;
         let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -1352,12 +1358,12 @@ fn validate_wav(bytes: &[u8], sample_rate: Option<u32>) -> Result<(), GatewayErr
                     return Err(invalid);
                 }
             }
-            b"data" if !data => {
-                data = size > 0 && size % 2 == 0;
+            b"data" if data.is_none() && size > 0 && size % 2 == 0 => {
+                data = Some(chunk);
             }
             _ => {}
         }
         rest = rest.get(end + size % 2..).ok_or(invalid)?;
     }
-    if format && data { Ok(()) } else { Err(invalid) }
+    if format { data.ok_or(invalid) } else { Err(invalid) }
 }

@@ -9,6 +9,63 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test]
+async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
+    use super::client::{ClientOptions, GatewayClient};
+    use super::permissions::{SessionGrant, SessionOperation};
+    use hermes_engine::subagents::Progress;
+    use std::collections::BTreeMap;
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({"title":"Delegating parent"})).await.unwrap();
+    let parent = created["session_id"].as_str().unwrap();
+    client.request("session.close", json!({"session_id":parent})).await.unwrap();
+    let dir = gateway.shared.library.session_dir(parent).unwrap();
+    let ledger = BTreeMap::from([
+        ("active".into(), Progress {
+            id:"active".into(), delegation_id:"batch".into(), status:"running".into(), ..Default::default()
+        }),
+        ("finished".into(), Progress {
+            id:"finished".into(), delegation_id:"batch".into(), status:"completed".into(),
+            summary:Some("Saved answer".into()), task_index:1, ..Default::default()
+        }),
+    ]);
+    let ledger: BTreeMap<String, Progress> = ledger;
+    fs::write(dir.join("delegations.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+
+    let resumed = client.request("session.resume", json!({"session_id":parent})).await.unwrap();
+    assert_eq!(resumed["delegations"][0]["status"], "interrupted");
+    assert_eq!(resumed["delegations"][1]["summary"], "Saved answer");
+    let batch = client.request("delegation.list", json!({"session_id":parent,"id":"batch"})).await.unwrap();
+    assert_eq!(batch["results"].as_array().unwrap().len(), 2);
+
+    let ticket = gateway.shared.issue_scoped_ticket(SessionGrant {
+        actor: "limited reader".into(),
+        sessions: [parent.to_owned()].into(),
+        operations: [SessionOperation::Read, SessionOperation::Control].into(),
+    }).unwrap();
+    let scoped = GatewayClient::new(ClientOptions::default());
+    scoped.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let restricted = scoped.request("session.resume", json!({"session_id":parent})).await.unwrap();
+    assert!(restricted.get("delegations").is_none());
+    for method in ["delegation.list", "delegation.cancel"] {
+        assert!(scoped.request(method, json!({"session_id":parent,"id":"batch"})).await.is_err());
+    }
+    scoped.close();
+
+    let other = client.request("session.create", json!({"title":"Independent conversation"})).await.unwrap();
+    let other = other["session_id"].as_str().unwrap();
+    let result = client.request("delegation.cancel", json!({"session_id":other,"id":"batch"})).await.unwrap();
+    assert_eq!(result["results"], json!([]));
+    assert_eq!(result["cancelled"], 0);
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     use super::client::{ClientOptions, GatewayClient};
     use hermes_engine::plugins::{CatalogEntry, Installed, PluginPolicy, PluginProvenance, PluginSource, Revocation, write_policy};

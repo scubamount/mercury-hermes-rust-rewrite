@@ -1,5 +1,6 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod recovery;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
@@ -13,6 +14,12 @@ pub(super) struct GroupMember {
     pub(super) display: String,
     pub(super) title: String,
     pub(super) first: bool,
+}
+
+enum QueueClaimSource {
+    Connector,
+    NativeWake,
+    Worker,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -95,6 +102,20 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
+        let status = match self.status.as_str() {
+            "queued" => "pending",
+            "started" if running => "pending",
+            "started" => "unknown",
+            "terminal" => self.outcome.as_deref().unwrap_or("unknown"),
+            status => status,
+        };
+        let error = self.result.as_ref().and_then(|value| {
+            value["error"].as_str().or_else(|| value["reason"].as_str())
+        });
+        GroupRoundOutcome { status, error }
+    }
+
     pub(super) fn bound_route(&self, home: &Path, mut current: Config) -> Result<hermes_engine::inference::ProviderRoute> {
         if let Some(endpoint) = &self.admitted_endpoint {
             current = endpoint.load(home, &current)?;
@@ -154,6 +175,9 @@ impl Receipt {
             "authority_epoch":epoch,"execution_generation":self.generation,"route_generation":self.route_generation});
         if let Some(occurrence) = &self.loop_occurrence {
             result["loop_occurrence"] = json!(occurrence);
+        }
+        if let Some(group) = &self.group {
+            result["group_round_id"] = json!(group.round);
         }
         if include_result {
             result["result"] = json!(self.result);
@@ -364,6 +388,31 @@ impl Authority {
         )
     }
 
+    pub(super) fn implicit_group_round(&self, active: Option<&str>) -> Option<&str> {
+        let receipt = match active {
+            Some(id) => self.receipts.iter().find(|receipt| receipt.id == id),
+            // A parked or unknown head blocks the queue; do not skip it.
+            None => self.receipts.iter().find(|receipt| receipt.status != "terminal")
+                .filter(|receipt| receipt.status == "queued"),
+        }?;
+        receipt.group.as_ref().map(|group| group.round.as_str())
+    }
+
+    pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
+        let mut members = self.receipts.iter()
+            .skip_while(|receipt| receipt.id != round)
+            .take_while(|receipt| receipt.group.as_ref().is_some_and(|group| group.round == round))
+            .peekable();
+        members.peek()?;
+        // Use the first unfinished or unsuccessful member, not the last receipt:
+        // a failure can cancel several later members in the same commit.
+        Some(members
+            .find(|member| member.outcome.as_deref() != Some("complete"))
+            .map_or(GroupRoundOutcome { status: "complete", error: None }, |member| {
+                member.group_round_outcome(running)
+            }))
+    }
+
     pub(super) fn persist(
         &self,
         writer: &ConversationWriter,
@@ -394,6 +443,12 @@ impl Authority {
             }
         }
         cancelled
+    }
+
+    pub(super) fn park_queued(&mut self) {
+        for receipt in self.receipts.iter_mut().filter(|receipt| receipt.status == "queued") {
+            receipt.status = "parked".into();
+        }
     }
 
     pub(super) fn cancel_group(&mut self, round: &str) {
@@ -754,7 +809,7 @@ impl Shared {
 
     pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Receipt>> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
-        self.claim_pending_locked(session, Some((id, permissions)))
+        self.claim_pending_locked(session, Some((id, permissions)), QueueClaimSource::Connector)
     }
 
     /// Settle a withdrawn channel input without claiming a turn. A running
@@ -798,7 +853,7 @@ impl Shared {
 
     pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Receipt>> {
         ensure!(lock(&session.settings).is_telegram_session(), "Expected a Telegram conversation");
-        self.claim_pending_locked(session, None)
+        self.claim_pending_locked(session, None, QueueClaimSource::Connector)
     }
 
     pub(crate) fn submission_receipt(&self, session: &LiveSession, submission_id: &str) -> Option<Value> {
@@ -1159,6 +1214,7 @@ impl Shared {
     fn begin(view: &mut View, receipt: &Receipt, cancel: CancellationToken) {
         view.generation = receipt.generation;
         view.running = true;
+        view.queued_claim_failure = None;
         view.started = Some(now());
         view.cancel = Some(cancel);
         view.current_admission = Some(receipt.id.clone());
@@ -1174,7 +1230,7 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_next(&self, session: &LiveSession) -> Result<Option<Receipt>> {
+    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Receipt>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -1182,12 +1238,12 @@ impl Shared {
         if connector_owned {
             return Ok(None);
         }
-        self.claim_pending_locked(session, None)
+        self.claim_pending_locked(session, None, source)
     }
 
     pub(super) fn start_next(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
         let _admissions = lock(&self.admissions);
-        if let Some(first) = self.claim_next(&session)? {
+        if let Some(first) = self.claim_next(&session, QueueClaimSource::NativeWake)? {
             self.register_worker(session, first);
         }
         Ok(())
@@ -1206,10 +1262,18 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_pending_locked(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
+    fn claim_pending_locked(
+        &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
+    ) -> Result<Option<Receipt>> {
         let sid = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
-        self.settle_unavailable_hosted_queue(session, &mut view)?;
+        let report_failure = matches!(source, QueueClaimSource::Worker);
+        self.settle_unavailable_hosted_queue(session, &mut view).inspect_err(|error| {
+            if report_failure {
+                self.emit_locked(session, &sid, &mut view, "error",
+                    json!({"message":format!("Could not claim queued turn: {error:#}")}));
+            }
+        })?;
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
@@ -1236,7 +1300,26 @@ impl Shared {
         }) else {
             return Ok(None);
         };
-        next.persist(&session.writer, None)?;
+        let retain_failure = !matches!(source, QueueClaimSource::Connector) && view.authority.route.is_native();
+        next.persist(&session.writer, None).inspect_err(|error| {
+            if report_failure || retain_failure {
+                // The claim is not published, so use its identity from the
+                // attempted transaction, not the preceding turn or a later head.
+                let mut payload = json!({
+                    "reason":"queued_claim_failed","admission_id":claim.id,
+                    "message":format!("Could not claim queued turn: {error:#}"),
+                });
+                if let Some(group) = &claim.group {
+                    payload["group_round_id"] = json!(group.round);
+                }
+                if report_failure {
+                    self.emit_scoped_locked(session, &sid, &mut view, "error", payload.clone(), EventScope::Session);
+                }
+                if retain_failure {
+                    view.queued_claim_failure = Some(payload);
+                }
+            }
+        })?;
         view.authority = next;
         view.revision += 1;
         self.skill_curator.note_activity();
@@ -1277,64 +1360,14 @@ impl Shared {
                 }
                 let claimed = {
                     let _admissions = lock(&owner.admissions);
-                    owner.claim_next(&session)
+                    owner.claim_next(&session, QueueClaimSource::Worker)
                 };
                 match claimed {
                     Ok(Some(next)) => admission = next,
-                    Ok(None) => break,
-                    Err(error) => {
-                        owner.emit(
-                            &session,
-                            "error",
-                            json!({"message":format!("Could not claim queued turn: {error:#}")}),
-                        );
-                        break;
-                    }
+                    Ok(None) | Err(_) => break,
                 }
             }
         }));
-    }
-
-    pub(super) async fn recover_queued(self: &Arc<Self>) -> Result<()> {
-        for summary in self.library.authority_sessions()? {
-            // A chat that cannot be read keeps its queue until it is repaired; the others still run.
-            if let Err(error) = self.recover_session_queue(&summary).await {
-                self.readiness.record_degradation(
-                    "storage",
-                    "session_recovery_failed",
-                    "Review the saved sessions that could not be recovered.",
-                );
-                eprintln!("Skipped the queue of conversation {}: {error:#}", summary.id);
-            }
-        }
-        Ok(())
-    }
-
-    async fn recover_session_queue(self: &Arc<Self>, summary: &hermes_library::SessionSummary) -> Result<()> {
-        let settings = Settings::read(&summary.directory)?;
-        if settings.channel_route.is_some() || settings.is_telegram_session() {
-            return Ok(());
-        }
-        // Only acquire the session lock for work owned by this gateway.
-        let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
-        let Some(authority) = authority.map(serde_json::from_value::<Authority>).transpose()? else {
-            return Ok(());
-        };
-        let Some(head) = authority.receipts.iter().find(|r| r.status != "terminal") else {
-            return Ok(());
-        };
-        let unavailable_hosted_room = authority.route.check_hosted_execution(self.hosted_rooms).is_err();
-        if head.status != "queued" && !unavailable_hosted_room {
-            return Ok(());
-        }
-        if !unavailable_hosted_room {
-            ensure!(authority.route.matches_receipt(head), "Queued admission belongs to an obsolete session route");
-        }
-        let session = self
-            .session(&summary.id)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
-        self.start_next(session)
     }
 
     pub(super) async fn resume_parked(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
@@ -1729,6 +1762,108 @@ mod publication_tests {
         drop(session);
         gateway.shutdown().await.unwrap();
     }
+    #[tokio::test]
+    async fn revoked_group_admission_publishes_its_parked_queue_state() {
+        use reliquary_governance::{
+            Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
+            RequestId, RoleDefinition, RoleId, ScopeDefinition, ScopeKind, VerifiedIdentity,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        let mut config = GatewayConfig::new(home.path(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        });
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = &gateway.shared;
+        let ada = shared.library.create_bot("Ada", "", "", "").unwrap();
+        let grace = shared.library.create_bot("Grace", "", "", "").unwrap();
+        let group = shared.library.create_group("Review", &[ada.name, grace.name]).unwrap();
+        let chat = shared.library.group_chat(&group.id).unwrap();
+        // Recover a real parked queue head so the member's round cannot start
+        // until the owner removes the blocker after withdrawing the grant.
+        fs::write(chat.directory.join("queued-prompts.json"),
+            r#"{"entries":[{"id":1,"text":"blocked","attachments":[]}],"in_flight":null}"#).unwrap();
+        let live = shared.session(&chat.id).await.unwrap();
+        let owner = Peer {
+            id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true,
+            local_native: true, provider_admin: true, verified_identity: None, member: None,
+            principal: None, allow_unattached: false,
+        };
+        owner.subscribe(&live, &chat.id);
+        let before = shared.resume(&json!({"session_id":chat.id}), &owner).await.unwrap();
+        let blocker = &before["pending"][0];
+        assert_eq!(blocker["status"], "parked");
+
+        let identity = auth::mercury::VerifiedIdentity {
+            issuer: "https://accounts.google.com".into(), subject: "group-member-fixture".into(),
+        };
+        let catalog = shared.auth.teams.initialize(&identity.issuer,
+            VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture")).unwrap();
+        let recovery = catalog.trusted_recovery_actor().unwrap();
+        let scope = teams::resource_scope(catalog.profile(), ScopeKind::Group, &group.id);
+        let assignment = Assignment { member: MemberId::new(), role: RoleId::new(), scope };
+        let change = |changes| catalog.apply(&recovery, &PolicyMutation {
+            request_id: RequestId::new(), expected_revision: catalog.revision().unwrap(), changes,
+        }).unwrap();
+        change(vec![
+            PolicyChange::AddMember {
+                member: assignment.member, source: MembershipSource::Teams, identity: identity.policy_binding(),
+            },
+            PolicyChange::SetScope {
+                scope, definition: ScopeDefinition { name: group.name, kind: ScopeKind::Group, rels: Default::default() },
+            },
+            PolicyChange::CreateRole {
+                role: assignment.role, definition: RoleDefinition {
+                    name: "Group participant".into(), tier: 0, permissions: [Permission::Access].into(),
+                    scopes: [scope].into(),
+                },
+            },
+            PolicyChange::AssignRole(assignment),
+            PolicyChange::SetTeamsEnabled(true),
+        ]);
+        let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+        let member = Peer {
+            id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true,
+            local_native: false, provider_admin: false,
+            verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)), member: Some(actor),
+            principal: None, allow_unattached: false,
+        };
+        shared.resume(&json!({"session_id":chat.id}), &member).await.unwrap();
+        let queued = shared.submit(&json!({"session_id":chat.id,"text":"Scoped review","queued":true}), &member).await.unwrap();
+        assert_eq!(queued["status"], "queued");
+        let round = &queued["group_round_id"];
+        change(vec![PolicyChange::RevokeAssignment(assignment)]);
+        shared.interrupt(&json!({"session_id":chat.id,"admission_id":blocker["admission_id"]}), &owner, true).await.unwrap();
+
+        let parked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame: Value = serde_json::from_str(&owner.events.next().await).unwrap();
+                let event = &frame["params"];
+                if event["type"] == "session.info"
+                    && event["payload"]["pending"][0]["admission_id"] == *round
+                    && event["payload"]["pending"][0]["status"] == "parked"
+                {
+                    break event["payload"]["pending"][0].clone();
+                }
+            }
+        }).await.unwrap();
+        let snapshot = shared.resume(&json!({"session_id":chat.id,"group_round_id":round}), &owner).await.unwrap();
+        assert_eq!(snapshot["running"], false);
+        assert_eq!(snapshot["pending"], json!([parked]));
+        assert_eq!(snapshot["group_round"]["status"], "parked");
+        let saved = read_record(&chat.directory).unwrap();
+        assert!(saved.history.turns.is_empty(), "withdrawn work wrote a transcript");
+        let authority = saved.authority.unwrap();
+        assert_eq!(authority.group_round(round.as_str().unwrap(), false).unwrap().status, "parked");
+        drop(live);
+        gateway.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn producer_result_is_committed_once_across_restart() {
         let dir = tempfile::tempdir().unwrap();

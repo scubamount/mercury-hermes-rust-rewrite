@@ -1,4 +1,7 @@
+mod admin;
+mod chat;
 mod client;
+mod operator;
 mod skills;
 mod telegram;
 
@@ -13,6 +16,11 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// Render a terminal operator failure for the gateway executable.
+pub fn operator_error_json(error: &anyhow::Error) -> Option<serde_json::Value> {
+    operator::error_json(error)
+}
 
 /// Handle shared command-line roles before starting the desktop or gateway.
 pub fn dispatch_role() -> Option<i32> {
@@ -39,6 +47,10 @@ pub async fn serve(
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
+    if let Some(command) = args.peek().and_then(|arg| operator::Command::parse(arg)) {
+        args.next();
+        return command.run(args).await;
+    }
     if args.peek().is_some_and(|argument| argument == "client") {
         args.next();
         return client::run(args).await;
@@ -103,6 +115,9 @@ pub async fn serve(
             "--help" | "-h" => {
                 println!(
                     "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                );
+                println!(
+                    "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
                 );
                 return Ok(());
             }

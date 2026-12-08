@@ -60,6 +60,72 @@ fn user_messages() -> Vec<Value> {
     vec![json!({"role":"user","content":"Hello"})]
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvVar {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVar {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, value) };
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe { std::env::remove_var(key) };
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_kinds_keep_their_wire_names() {
+    assert_eq!(ProviderKind::Auto.as_str(), "auto");
+    assert_eq!(ProviderKind::CliProxyApi.as_str(), "cliproxyapi");
+    assert_eq!(ProviderKind::OpenCodeGo.as_str(), "opencode_go");
+}
+
+#[test]
+fn provider_config_takes_the_explicit_environment_keys() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "opencode_go");
+    let _model = EnvVar::set("HERMES_RUST_MODEL", "kimi-k3");
+    let _key = EnvVar::set("HERMES_RUST_API_KEY", "explicit-fixture-key");
+    let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+    let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
+    let config = Config::from_profile_env(None);
+    assert_eq!(config.kind, ProviderKind::OpenCodeGo);
+    assert_eq!(config.base_url, OPENCODE_GO);
+    assert_eq!(config.model, "kimi-k3");
+    assert_eq!(config.api_key, "explicit-fixture-key");
+}
+
+#[test]
+fn provider_config_falls_back_to_an_official_key() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::remove("HERMES_RUST_PROVIDER_KIND");
+    let _base = EnvVar::set("HERMES_RUST_BASE_URL", OPENCODE_GO);
+    let _key = EnvVar::remove("HERMES_RUST_API_KEY");
+    let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
+    let config = Config::from_profile_env(None);
+    assert_eq!(config.kind, ProviderKind::Auto);
+    assert_eq!(config.api_key, "official-fixture-key");
+}
+
 #[test]
 fn terminal_calls_and_mixed_text_items_are_delivered_once() {
     let mut stream = ResponsesStream::default();
@@ -133,6 +199,24 @@ async fn streamed_and_structured_responses_share_selected_reasoning() {
         assert_eq!(provider.complete_json("Output JSON.", wire, "fixture_schema", &json!({"type":"object"}))
             .await.unwrap(), json!({"ok":true}));
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn complete_json_returns_the_structured_value() {
+    let router = Router::new().route("/v1/chat/completions", post(|| async {
+        Json(json!({"choices":[{"message":{"content":json!({"ok":true}).to_string()},"finish_reason":"stop"}]}))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let value = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.complete_json("Output JSON.", "Hello", "fixture_schema", &json!({"type":"object"})),
+    )
+    .await
+    .expect("complete_json timed out")
+    .unwrap();
+    assert_eq!(value, json!({"ok":true}));
     server.abort();
 }
 
@@ -315,6 +399,8 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         Some("OPENAI_API_KEY")
     );
     assert_eq!(official_key_env(ANTHROPIC), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
+    assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));
     for base in [
         "http://localhost:8000/v1",
         "https://evil.example/v1",
@@ -406,17 +492,20 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
     let provider = Provider::new(config).unwrap();
     let mut text = String::new();
     let custom_tool = json!({"type":"function","function":{"name":"custom","parameters":{"type":"object","properties":{}}}});
-    let calls = provider
-        .stream_with_tools(
+    let calls = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.stream_with_tools(
             user_messages(),
             std::slice::from_ref(&custom_tool),
             |delta| {
                 text.push_str(delta);
                 Ok(())
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("stream timed out")
+    .unwrap();
     assert_eq!(text, "I'll inspect the workspace.");
     assert_eq!(calls.len(), 2);
     assert_eq!(
@@ -508,10 +597,13 @@ async fn local_provider_needs_no_auth_and_empty_tool_registry_is_supported() {
     );
     let (base, server) = serve(router).await;
     let provider = Provider::new(config(base)).unwrap();
-    let calls = provider
-        .stream_with_tools(user_messages(), &[], |_| Ok(()))
-        .await
-        .unwrap();
+    let calls = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())),
+    )
+    .await
+    .expect("stream timed out")
+    .unwrap();
     assert!(calls.is_empty());
     let (headers, body) = captured_rx.recv().await.unwrap();
     assert!(!headers.contains_key("authorization"));
@@ -764,6 +856,20 @@ fn permits_empty_usage_trailer_after_finish_but_rejects_late_tokens() {
 }
 
 #[test]
+fn openai_stream_accept_returns_true_only_for_the_done_sentinel() {
+    let mut stream = OpenAiStream::default();
+    let mut text = String::new();
+    let mut emit = |delta: &str| { text.push_str(delta); Ok(()) };
+    assert!(!stream.accept(
+        r#"{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#,
+        &mut emit,
+    ).unwrap());
+    drop(emit);
+    assert_eq!(text, "Hello");
+    assert!(stream.accept("[DONE]", &mut |_| Ok(())).unwrap());
+}
+
+#[test]
 fn codex_subscription_uses_the_responses_protocol() {
     let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
     let (protocol, url) = config.endpoint().unwrap();
@@ -772,11 +878,11 @@ fn codex_subscription_uses_the_responses_protocol() {
     let minimax = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
     let (protocol, url) = minimax.endpoint().unwrap();
     assert_eq!((protocol, url.as_str()), (Protocol::Anthropic, "https://api.minimax.io/anthropic/v1/messages"));
-    let body = responses_body("gpt-5.5", vec![
+    let body = responses_body_aliased("gpt-5.5", vec![
         json!({"role":"system","content":"Be brief."}), json!({"role":"user","content":"hi"}),
         json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
         json!({"role":"tool","tool_call_id":"c1","content":"ok"}),
-    ], &[json!({"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object"}}})]);
+    ], &[json!({"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object"}}})], false);
     assert_eq!(body["instructions"], "Be brief.");
     assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     assert_eq!(body["input"][1]["type"], "function_call");
@@ -1076,6 +1182,34 @@ async fn managed_portal_catalog_retries_authentication_with_the_same_grant() {
     assert_eq!(key, NEW_KEY);
     assert_eq!(response.json::<Value>().await.unwrap()["data"][0]["id"], "fixture-model");
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_portal_catalog_renews_an_invalid_bearer_rejection() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/models", axum::routing::get(move |headers: HeaderMap| {
+        let observed = observed.clone();
+        async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            if headers["authorization"] == format!("Bearer {OLD_KEY}") {
+                return (StatusCode::FORBIDDEN, [("www-authenticate", "Bearer error=\"invalid_token\"")], Json(json!({"error":{"message":"invalid token"}}))).into_response();
+            }
+            Json(json!({"data":[{"id":"fixture-model"}]})).into_response()
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let client = Client::new();
+    let catalog = format!("{base}/v1/models");
+    let request = |key: &str| client.get(&catalog).bearer_auth(key);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let credential = managed_fixture(refreshes.clone())().await.unwrap();
+    let (response, key) = Provider::portal_catalog_request(credential, request).await.unwrap();
+    assert_eq!(key, NEW_KEY);
+    assert_eq!(response.json::<Value>().await.unwrap()["data"][0]["id"], "fixture-model");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     server.abort();
 }
@@ -1530,7 +1664,7 @@ async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
     assert_eq!(block["tool_use_id"],"shot");
     assert_eq!(block["content"][0]["source"]["data"], PNG);
     assert_eq!(block["content"][1]["text"],"annotation");
-    let responses = responses_body("vision",messages,&[]);
+    let responses = responses_body_aliased("vision",messages,&[],false);
     let output = responses["input"].as_array().unwrap().iter().find(|item|item["type"]=="function_call_output").unwrap();
     assert_eq!(output["call_id"],"shot");
     assert_eq!(output["output"][0]["image_url"], format!("data:image/png;base64,{PNG}"));
@@ -1540,5 +1674,679 @@ async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
     assert_eq!(parts[tool]["tool_call_id"],"shot");
     assert!(!parts[tool]["content"].as_str().unwrap().contains(PNG));
     assert_eq!(parts[tool+1]["content"][1]["image_url"]["url"],format!("data:image/png;base64,{PNG}"));
+    server.abort();
+}
+
+#[test]
+fn opencode_go_providers_always_carry_a_session() {
+    let config = Config { base_url: OPENCODE_GO.into(), model: "kimi-k3".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() };
+    let first = Provider::new(config.clone()).unwrap();
+    let second = Provider::new(config).unwrap();
+    assert!(first.options().session_id.starts_with("ses_"));
+    assert_eq!(first.options().session_id, second.options().session_id);
+}
+
+#[test]
+fn opencode_go_model_ids_are_bare_slugs() {
+    assert_eq!(opencode_go_model_id("opencode-go/kimi-k3"), "kimi-k3");
+    assert_eq!(opencode_go_model_id("opencode/kimi-k3"), "kimi-k3");
+    assert_eq!(opencode_go_model_id(" kimi-k3 "), "kimi-k3");
+    assert_eq!(opencode_go_model_id("minimax-m3"), "minimax-m3");
+}
+
+#[test]
+fn opencode_go_paths_follow_the_gateway_grammar() {
+    let canonical = Config {
+        base_url: OPENCODE_GO.into(),
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    };
+    let (protocol, url) = canonical.endpoint().unwrap();
+    assert_eq!(protocol, Protocol::OpenAi);
+    assert_eq!(url.as_str(), "https://opencode.ai/inference/go/openai/v1/chat/completions");
+    let legacy = Config { base_url: "https://opencode.ai/zen/go/v1/".into(), ..canonical.clone() };
+    legacy.validate().unwrap();
+    assert_eq!(legacy.endpoint().unwrap(), (Protocol::OpenAi, url.clone()));
+    let rejected = Config { base_url: "https://opencode.ai/other".into(), ..canonical.clone() };
+    assert!(rejected.validate().is_err(), "only documented Go bases are accepted on opencode.ai");
+    let provider = Provider::new(canonical.clone()).unwrap();
+    assert_eq!(provider.catalog_url().unwrap().as_str(), "https://opencode.ai/inference/go/v1/models");
+    assert_eq!(canonical.opencode_go_usage_url().unwrap().as_str(), "https://opencode.ai/inference/go/v1/usage");
+    // A custom Go-compatible proxy keeps its own base path.
+    let custom = Config { base_url: "http://127.0.0.1:9/proxy".into(), ..canonical };
+    assert_eq!(custom.endpoint().unwrap().1.as_str(), "http://127.0.0.1:9/proxy/openai/v1/chat/completions");
+}
+
+#[test]
+fn native_catalog_bases_stay_on_the_configured_endpoint() {
+    for (base, catalog, protocol, scheme, path) in [
+        ("https://opencode.ai", "https://opencode.ai/custom/openai/v1", "responses", "https", "/custom/openai/v1/responses"),
+        ("http://127.0.0.1:9/proxy", "http://127.0.0.1:9/custom/openai/v1", "chat-completions", "http", "/custom/openai/v1/chat/completions"),
+        ("https://example.test:80/proxy", "http://example.test:80/custom/openai/v1", "chat-completions", "https", "/proxy/openai/v1/chat/completions"),
+        ("https://example.test/proxy", "https://evil.example/openai/v1", "responses", "https", "/proxy/openai/v1/responses"),
+        ("https://example.test:8443/proxy", "https://example.test/openai/v1", "responses", "https", "/proxy/openai/v1/responses"),
+    ] {
+        let provider = Provider::new_with_options(Config {
+            base_url: base.into(),
+            model: "gpt-6-luna".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: Some(protocol.into()),
+            api_base_url: Some(catalog.into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(provider.endpoint.scheme(), scheme, "{base}");
+        assert_eq!(provider.endpoint.path(), path, "{base}");
+    }
+}
+
+#[test]
+fn resolve_config_skips_native_provider_kinds() {
+    assert!(super::skips_provider_resolution(ProviderKind::CliProxyApi));
+    assert!(super::skips_provider_resolution(ProviderKind::OpenCodeGo));
+    assert!(!super::skips_provider_resolution(ProviderKind::Auto));
+}
+
+#[tokio::test]
+async fn resolve_config_returns_go_and_cliproxy_routes_unchanged() {
+    for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo] {
+        let config = Config {
+            kind,
+            base_url: "http://127.0.0.1:1/proxy".into(),
+            model: "fixture-model".into(),
+            api_key: "fixture-key".into(),
+            ..Default::default()
+        };
+        let resolved = Provider::resolve_config(config.clone()).await.unwrap();
+        assert_eq!(resolved.kind, kind);
+        assert_eq!(resolved.base_url, config.base_url);
+        assert_eq!(resolved.model, config.model);
+        assert_eq!(resolved.api_key, config.api_key);
+    }
+}
+
+#[tokio::test]
+async fn opencode_go_requests_carry_bearer_session_and_mercury_identity() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded = seen.clone();
+    let router = Router::new().route("/openai/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let recorded = recorded.clone();
+        async move {
+            recorded.lock().unwrap().push((
+                headers["authorization"].to_str().unwrap().to_owned(),
+                body["model"].as_str().unwrap_or_default().to_owned(),
+            ));
+            assert_eq!(headers["x-opencode-session"], "ses_fixture");
+            assert_eq!(headers["x-title"], "Mercury");
+            assert!(headers["user-agent"].to_str().unwrap().starts_with("Mercury/"));
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "opencode-go/kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions { session_id: "ses_fixture".into(), ..Default::default() }).unwrap();
+    provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), [("Bearer go-fixture-key".to_owned(), "kimi-k3".to_owned())]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_session_header_is_stable_per_conversation() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = seen.clone();
+    let router = Router::new().route("/openai/v1/chat/completions", post(move |headers: HeaderMap| {
+        let recorded = recorded.clone();
+        async move {
+            recorded.lock().unwrap().push(headers["x-opencode-session"].to_str().unwrap().to_owned());
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let config = Config { base_url: base, model: "kimi-k3".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() };
+    let first = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::open(first.path()).unwrap();
+    let (events, _receiver) = async_channel::unbounded();
+    for prompt in ["first turn", "second turn"] {
+        session.turn(config.clone(), prompt.into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+    }
+    let other = tempfile::tempdir().unwrap();
+    let mut elsewhere = crate::Session::open(other.path()).unwrap();
+    elsewhere.turn(config, "another conversation".into(), events, crate::CancellationToken::new()).await.unwrap();
+    let ids = seen.lock().unwrap().clone();
+    assert_eq!(ids.len(), 3);
+    assert!(ids[0].starts_with("ses_"));
+    assert_eq!(ids[0], ids[1], "one conversation keeps one session ID across turns");
+    assert_ne!(ids[0], ids[2], "another conversation gets a different session ID");
+    drop(session);
+    drop(elsewhere);
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_rate_limits_keep_the_retry_path() {
+    let router = Router::new().route("/openai/v1/chat/completions", post(|| async {
+        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "3")], "slow down")
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(Config { base_url: base, model: "kimi-k3".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() }).unwrap();
+    let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+    assert!(can_fallback(&error), "ordinary 429s stay on the retry/fallback path");
+    assert!(retry_until(&error).is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_usage_authenticates_a_nonempty_key() {
+    use axum::routing::get;
+    let app = Router::new().route("/v1/usage", get(|| async {
+        (StatusCode::BAD_REQUEST, [("www-authenticate", "Bearer error=\"invalid_token\"")], Json(json!({"error":{"message":"invalid token"}})))
+    }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }).unwrap();
+    let error = provider.opencode_go_usage().await.unwrap_err();
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Authentication);
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_entitlement_failures_are_final_and_clear() {
+    use std::sync::atomic::AtomicUsize;
+    for (status, body, expected) in [
+        (401, json!({"error":{"message":"Invalid API key"}}), "Invalid API key"),
+        (403, json!({"error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}), "EntitlementError: OpenCode Go subscription required."),
+        (400, json!({"error":{"message":"This model isn't included in OpenCode Go"}}), "isn't included in OpenCode Go"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = Router::new().route("/openai/v1/chat/completions", post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::from_u16(status).unwrap(), Json(body.clone()))
+            }
+        }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new(Config { base_url: base, model: "kimi-k3".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() }).unwrap();
+        let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+        assert!(!can_fallback(&error), "entitlement errors stay on the selected provider");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "entitlement errors are not retried");
+        server.abort();
+    }
+}
+
+#[test]
+fn every_entitlement_phrase_and_the_400_guard_is_recognised() {
+    for reason in [
+        "EntitlementError from the workspace",
+        "OpenCode Go subscription required",
+        "This model isn't included in the plan",
+        "This model is not included in the plan",
+        "This model is not included in OpenCode Go",
+    ] {
+        let error = opencode_go_entitlement_error(StatusCode::BAD_REQUEST, Some(reason), None)
+            .unwrap_or_else(|| panic!("{reason} must be an entitlement error"));
+        assert!(error.downcast_ref::<ProviderFailure>().is_none(), "{reason}");
+    }
+    assert!(opencode_go_entitlement_error(StatusCode::BAD_REQUEST, Some("bad request"), None).is_none());
+    assert!(opencode_go_entitlement_error(StatusCode::UNAUTHORIZED, Some("bad key"), None).is_some());
+    assert!(opencode_go_entitlement_error(StatusCode::FORBIDDEN, None, None).is_some());
+}
+
+const RESPONSES_TEXT: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}]}}\n\n",
+);
+
+#[tokio::test]
+async fn opencode_go_routes_each_native_protocol_from_catalog_metadata() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, HeaderMap, Value)>::new()));
+    let record = |requests: &Arc<std::sync::Mutex<Vec<(String, HeaderMap, Value)>>>,
+                  path: &'static str,
+                  headers: HeaderMap,
+                  body: Value| {
+        requests.lock().unwrap().push((path.to_owned(), headers, body));
+    };
+    let chat_seen = requests.clone();
+    let responses_seen = requests.clone();
+    let messages_seen = requests.clone();
+    let app = Router::new()
+        .route("/openai/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let seen = chat_seen.clone();
+            async move { record(&seen, "/openai/v1/chat/completions", headers, body); sse(OPENAI_TEXT) }
+        }))
+        .route("/openai/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let seen = responses_seen.clone();
+            async move { record(&seen, "/openai/v1/responses", headers, body); sse(RESPONSES_TEXT) }
+        }))
+        .route("/anthropic/v1/messages", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let seen = messages_seen.clone();
+            async move { record(&seen, "/anthropic/v1/messages", headers, body); sse(ANTHROPIC_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    for (protocol, model, api_base) in [
+        ("chat-completions", "deepseek-v4-pro", format!("{base}/openai/v1")),
+        ("responses", "gpt-6-luna", format!("{base}/openai/v1")),
+        ("messages", "claude-haiku-5-5", format!("{base}/anthropic/v1")),
+    ] {
+        let provider = Provider::new_with_options(Config {
+            base_url: base.clone(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: Some(protocol.into()),
+            api_base_url: Some(api_base),
+            session_id: "ses_native".into(),
+            ..Default::default()
+        }).unwrap();
+        let mut text = String::new();
+        provider.stream_with_tools(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+        assert!(!text.is_empty(), "{protocol}");
+        if protocol == "responses" {
+            assert!(provider.aliases_reserved_tools());
+        }
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (path, headers, body) in requests.iter() {
+        assert_eq!(headers["authorization"], "Bearer go-fixture-key");
+        assert_eq!(headers["x-opencode-session"], "ses_native");
+        assert!(headers["user-agent"].to_str().unwrap().starts_with("Mercury/"));
+        assert!(body["model"].is_string());
+        if path == "/anthropic/v1/messages" {
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+            assert!(body["max_tokens"].as_u64().is_some_and(|tokens| tokens > 0));
+        }
+        if path == "/openai/v1/responses" {
+            assert_eq!(body["store"], false);
+            assert!(body["input"].is_array());
+        }
+    }
+    let by_path = |path: &str| requests.iter().find(|(seen, _, _)| seen == path).unwrap();
+    assert_eq!(by_path("/openai/v1/chat/completions").2["model"], "deepseek-v4-pro");
+    assert_eq!(by_path("/openai/v1/responses").2["model"], "gpt-6-luna");
+    assert_eq!(by_path("/anthropic/v1/messages").2["model"], "claude-haiku-5-5");
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_clamps_explicit_output_to_the_catalog_limit() {
+    use axum::routing::get;
+    let seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured = seen.clone();
+    let app = Router::new()
+        .route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"kimi-k3","limit":{"output":128}}]}))
+        }))
+        .route("/openai/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            *captured.lock().unwrap() = Some(body);
+            async move { sse(OPENAI_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        max_output_tokens: Some(4_096),
+        ..Default::default()
+    }).unwrap().with_model_route().await.unwrap();
+    let mut text = String::new();
+    provider.stream_with_tools(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(seen.lock().unwrap().as_ref().unwrap()["max_tokens"], 128);
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_ignores_a_zero_catalog_output_limit() {
+    use axum::routing::get;
+    let seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured = seen.clone();
+    let app = Router::new()
+        .route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"kimi-k3","limit":{"output":0}}]}))
+        }))
+        .route("/openai/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            *captured.lock().unwrap() = Some(body);
+            async move { sse(OPENAI_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        max_output_tokens: Some(4_096),
+        ..Default::default()
+    }).unwrap().with_model_route().await.unwrap();
+    provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(seen.lock().unwrap().as_ref().unwrap()["max_tokens"], 4_096);
+    server.abort();
+}
+
+#[test]
+fn reserved_tool_aliases_apply_only_to_opencode_go_responses() {
+    let provider = |kind: ProviderKind, protocol: &str| Provider::new_with_options(Config {
+        base_url: "http://127.0.0.1:9/proxy".into(),
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some(protocol.into()),
+        ..Default::default()
+    }).unwrap();
+    assert!(provider(ProviderKind::OpenCodeGo, "responses").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::OpenCodeGo, "chat-completions").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::OpenCodeGo, "messages").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::Auto, "responses").aliases_reserved_tools());
+}
+
+#[test]
+fn opencode_go_unknown_protocols_fall_back_to_chat_completions() {
+    for (protocol, api_base) in [
+        (None, None),
+        (Some("interactions"), Some("https://opencode.ai/inference/go/google/v1beta")),
+        (Some("generate-content"), Some("https://opencode.ai/inference/go/google/v1beta")),
+        (Some("future-protocol"), None),
+    ] {
+        let provider = Provider::new_with_options(Config {
+            base_url: OPENCODE_GO.into(),
+            model: "gemini-4-argon".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: protocol.map(str::to_owned),
+            api_base_url: api_base.map(str::to_owned),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(provider.protocol, Protocol::OpenAi);
+        assert_eq!(provider.endpoint.path(), "/inference/go/openai/v1/chat/completions");
+    }
+    // `GenerationOptions::validate` still rejects a malformed persisted value.
+    let invalid = crate::models::GenerationOptions {
+        api_protocol: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(invalid.validate().is_err());
+
+    // A catalog base URL from another host never redirects the configured endpoint.
+    let guarded = Provider::new_with_options(Config {
+        base_url: "http://127.0.0.1:9".into(),
+        model: "gpt-6-luna".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some("responses".into()),
+        api_base_url: Some("https://evil.example/openai/v1".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(guarded.endpoint.host_str(), Some("127.0.0.1"));
+    assert_eq!(guarded.endpoint.path(), "/openai/v1/responses");
+}
+
+#[tokio::test]
+async fn opencode_go_reasoning_uses_family_rules_and_the_catalog_field() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let messages_seen = bodies.clone();
+    let app = Router::new()
+        .route("/openai/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move { seen.lock().unwrap().push(body); sse(OPENAI_TEXT) }
+        }))
+        .route("/anthropic/v1/messages", post(move |Json(body): Json<Value>| {
+            let seen = messages_seen.clone();
+            async move { seen.lock().unwrap().push(body); sse(ANTHROPIC_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    let run = |model: &str, protocol: &str, effort: &str, field: Option<&str>, efforts: &[&str]| {
+        let provider = Provider::new_with_options(Config {
+            base_url: base.clone(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: Some(protocol.into()),
+            reasoning_effort: Some(effort.into()),
+            reasoning_field: field.map(str::to_owned),
+            reasoning_efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            ..Default::default()
+        }).unwrap();
+        async move {
+            provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+        }
+    };
+    run("kimi-k3", "chat-completions", "high", Some("reasoning_content"), &["low", "high", "max"]).await;
+    run("deepseek-v4-pro", "chat-completions", "none", Some("reasoning_content"), &["high", "max"]).await;
+    run("glm-5.4", "chat-completions", "xhigh", Some("reasoning_content"), &["low", "high", "max"]).await;
+    run("claude-haiku-5-5", "messages", "medium", None, &["low", "medium", "high"]).await;
+    run("kimi-k3", "chat-completions", "low", Some("reasoning_content"), &["max"]).await;
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert!(bodies[0].get("thinking").is_none(), "Kimi accepts effort or toggle, not both");
+    assert_eq!(bodies[1]["thinking"], json!({"type":"disabled"}));
+    assert!(bodies[1].get("reasoning_effort").is_none());
+    assert_eq!(bodies[2]["reasoning_effort"], "high", "unsupported GLM effort clamps to the catalog");
+    assert_eq!(bodies[3]["thinking"]["type"], "enabled");
+    assert!(bodies[3]["thinking"]["budget_tokens"].as_u64().unwrap() >= 1024);
+    assert!(!bodies[3].get("temperature").is_some());
+    assert_eq!(bodies[4]["thinking"], json!({"type":"enabled"}));
+    assert!(bodies[4].get("reasoning_effort").is_none());
+    server.abort();
+}
+
+#[test]
+fn opencode_go_reasoning_field_is_configurable() {
+    let mut stream = OpenAiStream { reasoning_field: "reasoning_text".into(), ..OpenAiStream::default() };
+    stream.accept(r#"{"choices":[{"index":0,"delta":{"reasoning_text":"private"},"finish_reason":null}]}"#, &mut |_| Ok(())).unwrap();
+    stream.accept(r#"{"choices":[{"index":0,"delta":{"content":"Answer"},"finish_reason":"stop"}]}"#, &mut |_| Ok(())).unwrap();
+    assert_eq!(stream.reasoning_content.as_deref(), Some("private"));
+    assert!(stream.finish().unwrap().is_empty());
+    let mut default = OpenAiStream::default();
+    default.accept(r#"{"choices":[{"index":0,"delta":{"reasoning_content":"standard"},"finish_reason":null}]}"#, &mut |_| Ok(())).unwrap();
+    assert_eq!(default.reasoning_content.as_deref(), Some("standard"));
+}
+
+#[test]
+fn anthropic_reasoning_uses_the_documented_budgets() {
+    for (effort, expected) in [
+        ("minimal", 1_024),
+        ("low", 1_024),
+        ("medium", 4_096),
+        ("high", 10_240),
+        ("xhigh", 24_576),
+    ] {
+        let mut body = json!({"max_tokens": 100_000, "temperature": 0.5});
+        apply_opencode_go_anthropic_reasoning(&mut body, effort, &[]);
+        assert_eq!(body["thinking"]["budget_tokens"], expected, "{effort}");
+        assert!(body.get("temperature").is_none(), "{effort}");
+    }
+}
+
+#[tokio::test]
+async fn the_configured_reasoning_field_is_read_from_the_wire() {
+    let router = Router::new().route("/v1/chat/completions", post(|| async {
+        sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"private\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(config(format!("{base}/v1")), crate::models::GenerationOptions {
+        reasoning_field: Some("reasoning_text".into()),
+        ..Default::default()
+    }).unwrap();
+    let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(output.continuation.unwrap().reasoning_content, "private");
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_responses_stream_restores_aliased_tool_names() {
+    let router = Router::new().route("/openai/v1/responses", post(|| async {
+        sse(concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"mercury_search_files\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"mercury_search_files\",\"arguments\":\"{}\"}]}}\n\n",
+        ))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base.clone(),
+        model: "gpt-6-luna".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some("responses".into()),
+        api_base_url: Some(format!("{base}/openai/v1")),
+        ..Default::default()
+    }).unwrap();
+    let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(output.calls[0].name, "search_files");
+    server.abort();
+}
+
+#[test]
+fn opencode_reserved_response_tools_are_aliased_and_restored() {
+    let messages = vec![
+        json!({"role":"user","content":"Find it"}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function",
+            "function":{"name":"search_files","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"call-1","content":"ok"}),
+    ];
+    let tools = vec![
+        json!({"type":"function","function":{"name":"web_search","description":"Search","parameters":{"type":"object"}}}),
+        json!({"type":"function","function":{"name":"search_files","description":"Files","parameters":{"type":"object"}}}),
+        json!({"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object"}}}),
+    ];
+    let body = responses_body_aliased("grok-4.7", messages.clone(), &tools, true);
+    let names: Vec<_> = body["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+    assert_eq!(names, ["mercury_web_search", "mercury_search_files", "read_file"]);
+    let call = body["input"].as_array().unwrap().iter().find(|item| item["type"] == "function_call").unwrap();
+    assert_eq!(call["name"], "mercury_search_files");
+    let plain = responses_body_aliased("grok-4.7", messages, &tools, false);
+    assert_eq!(plain["tools"][0]["name"], "web_search");
+
+    let mut stream = ResponsesStream { aliases: true, ..ResponsesStream::default() };
+    let call = json!({"type":"function_call","call_id":"call-1","name":"mercury_search_files","arguments":"{}"});
+    for event in [
+        json!({"type":"response.output_item.done","item":call}),
+        json!({"type":"response.completed","response":{"output":[call]}}),
+    ] {
+        stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap();
+    }
+    let calls = stream.finish().unwrap();
+    assert_eq!(calls[0].name, "search_files");
+}
+
+#[tokio::test]
+async fn opencode_go_window_limits_are_distinct_quota_errors() {
+    for (body, quota) in [
+        (json!({"error":{"type":"usage_limit_reached","message":"Go usage limit reached for the rolling window"}}), true),
+        (json!({"error":{"message":"Too many requests per minute for this model"}}), false),
+    ] {
+        let router = Router::new().route("/openai/v1/chat/completions", post(move || {
+            let body = body.clone();
+            async move { (StatusCode::TOO_MANY_REQUESTS, Json(body)) }
+        }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new(Config { base_url: base, model: "glm-5.4".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() }).unwrap();
+        let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+        assert!(can_fallback(&error));
+        let message = format!("{error:#}");
+        if quota {
+            assert!(message.contains("OpenCode Go usage limit reached"), "{message}");
+        } else {
+            assert!(!message.contains("OpenCode Go usage limit reached"), "{message}");
+            assert!(message.contains("HTTP 429"), "{message}");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn opencode_go_messages_route_streams_tool_calls_with_bearer_auth() {
+    let captured = Arc::new(std::sync::Mutex::new(None::<(HeaderMap, Value)>));
+    let seen = captured.clone();
+    let router = Router::new().route("/anthropic/v1/messages", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move { *seen.lock().unwrap() = Some((headers, body)); sse(ANTHROPIC_TOOLS) }
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "claude-haiku-5-5".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some("messages".into()),
+        ..Default::default()
+    }).unwrap();
+    let calls = provider.stream_with_tools(user_messages(), &crate::tools::tool_specs(), |_| Ok(())).await.unwrap();
+    assert!(!calls.is_empty());
+    let (headers, body) = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(headers["authorization"], "Bearer go-fixture-key");
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert!(body["max_tokens"].as_u64().is_some_and(|tokens| tokens > 0));
+    assert!(body["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
+    server.abort();
+}
+
+#[tokio::test]
+async fn opencode_go_responses_sends_catalog_effort() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let router = Router::new().route("/openai/v1/responses", post(move |Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move { seen.lock().unwrap().push(body); sse(RESPONSES_TEXT) }
+    }));
+    let (base, server) = serve(router).await;
+    for effort in ["max", "none"] {
+        let provider = Provider::new_with_options(Config {
+            base_url: base.clone(),
+            model: "gpt-6-luna".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            reasoning_effort: Some(effort.into()),
+            reasoning_efforts: ["none", "low", "medium", "high", "xhigh", "max"].iter().map(|effort| (*effort).to_owned()).collect(),
+            ..Default::default()
+        }).unwrap();
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+    }
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0]["reasoning"]["effort"], "max");
+    assert_eq!(bodies[1]["reasoning"]["effort"], "none");
     server.abort();
 }

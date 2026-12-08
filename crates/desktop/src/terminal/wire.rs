@@ -16,6 +16,7 @@ pub(super) enum Access {
     Remote {
         root: PathBuf,
         url: String,
+        auth_origin: String,
         token: String,
         tls_ca: Option<PathBuf>,
         tls_pin: Option<Vec<u8>>,
@@ -68,7 +69,7 @@ impl Access {
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
                 Ok((origin(&http)?, ticket))
             }
-            Self::Remote { root, url, token, tls_ca, tls_pin } => {
+            Self::Remote { root, url, auth_origin, token, tls_ca, tls_pin } => {
                 let base = origin(url)?;
                 let mut endpoint = base.clone();
                 endpoint.set_path(&format!(
@@ -79,7 +80,7 @@ impl Access {
                     .query_pairs_mut()
                     .append_pair("socket", "host-terminal");
                 let token = if token.is_empty() {
-                    crate::gateway_oauth::access_token(root, url).await?
+                    crate::gateway_oauth::access_token(root, auth_origin).await?
                 } else {
                     token.clone()
                 };

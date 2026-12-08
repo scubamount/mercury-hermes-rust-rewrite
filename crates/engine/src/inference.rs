@@ -3,7 +3,7 @@
 use crate::{
     Config, accounts,
     credentials::{EndpointStore, scope_for},
-    models::GenerationOptions,
+    models::{GenerationOptions, NativeRoute},
     portal,
     provider::Provider,
 };
@@ -22,17 +22,32 @@ pub struct ModelIdentity {
 }
 
 /// A selected provider and its group, carried together through inference.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ProviderRoute {
     pub config: Config,
     pub group: Option<String>,
     pub endpoint_id: Option<String>,
     pub wire: Option<crate::cliproxyapi::Wire>,
+    /// The saved native route (OpenCode Go protocol and catalog metadata), when known.
+    pub native: NativeRoute,
+    /// The conversation's OpenCode session, when this route belongs to a chat turn.
+    pub session_id: String,
 }
 
 impl ProviderRoute {
-    pub fn new(config: Config, group: Option<String>) -> Self { Self { config, group, endpoint_id: None, wire: None } }
+    pub fn new(config: Config, group: Option<String>) -> Self {
+        Self {
+            config,
+            group,
+            endpoint_id: None,
+            wire: None,
+            native: NativeRoute::default(),
+            session_id: String::new(),
+        }
+    }
     pub fn with_wire(mut self, wire: Option<crate::cliproxyapi::Wire>) -> Self { self.wire = wire; self }
+    pub fn with_native(mut self, native: NativeRoute) -> Self { self.native = native; self }
+    pub fn with_session(mut self, session_id: String) -> Self { self.session_id = session_id; self }
 }
 
 /// Fingerprint the actual effective destination without exposing routing or credential material.
@@ -113,8 +128,10 @@ impl InferenceTarget {
                 validate_endpoint_id(id)?;
                 let name = if id.starts_with("endpoint:") { id.clone() }
                     else if id.contains(':') { format!("endpoint:{id}") } else { id.clone() };
-                let (id, config, group) = EndpointStore::open(&home.join("providers"))?.model_route(&name)?;
-                let mut route = ProviderRoute::new(config, group);
+                let store = EndpointStore::open(&home.join("providers"))?;
+                let (id, config, group) = store.model_route(&name)?;
+                let mut route = ProviderRoute::new(config, group)
+                    .with_native(store.native_route(&id)?.unwrap_or_default());
                 route.endpoint_id = Some(id);
                 route
             }
@@ -230,9 +247,13 @@ impl CompletionInference {
         mut options: GenerationOptions,
     ) -> Result<Self> {
         let route = target.resolve(home, Some(chat), model)?;
+        options.provider_group = route.group;
+        options.fill_native_route(&route.native);
+        if options.session_id.is_empty() {
+            options.session_id.clone_from(&route.session_id);
+        }
         let config = route.config;
         let wire = route.wire;
-        options.provider_group = route.group;
         options.reasoning_object =
             reqwest::Url::parse(&config.base_url)?.host_str() == Some("openrouter.ai");
         options.validate()?;

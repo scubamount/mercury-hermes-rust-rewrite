@@ -42,7 +42,67 @@ pub struct PluginStatus {
     pub provider: Option<String>,
     pub issue: Option<String>,
     pub unsupported: Vec<String>,
+    pub contributions: Vec<PluginContribution>,
     pub handle: Option<PythonPlugin>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionKind {
+    Tool,
+    Command,
+    Hook,
+    Provider,
+    Platform,
+    ContextReference,
+    SystemPromptSection,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PluginContribution {
+    pub kind: ContributionKind,
+    pub key: String,
+}
+
+impl PluginStatus {
+    pub fn contribution_catalog(&self) -> Vec<Value> {
+        self.contributions.iter().map(|entry| {
+            let activation = match entry.kind {
+                ContributionKind::Tool | ContributionKind::ContextReference | ContributionKind::SystemPromptSection => "next_session",
+                ContributionKind::Provider | ContributionKind::Platform => "reload",
+                ContributionKind::Command | ContributionKind::Hook => "now",
+            };
+            json!({"owner":self.id,"kind":entry.kind,"key":entry.key,"activation":activation})
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod contribution_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_reports_owner_kind_and_activation_for_each_registration() {
+        use ContributionKind::*;
+        let types = [
+            (Tool, "tool", "next_session"),
+            (Command, "command", "now"),
+            (Hook, "hook", "now"),
+            (Provider, "provider", "reload"),
+            (Platform, "platform", "reload"),
+            (ContextReference, "context_reference", "next_session"),
+            (SystemPromptSection, "system_prompt_section", "next_session"),
+        ];
+        let status = PluginStatus {
+            id: "fixture".into(), title: "Fixture".into(), commands: vec![], provider: None,
+            issue: None, unsupported: vec![], handle: None,
+            contributions: types.iter().map(|&(kind, key, _)| PluginContribution { kind, key: key.into() }).collect(),
+        };
+        let expected: Vec<_> = types.into_iter().map(|(_, kind, activation)| {
+            json!({"owner":"fixture","kind":kind,"key":kind,"activation":activation})
+        }).collect();
+        assert_eq!(status.contribution_catalog(), expected);
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -52,6 +112,8 @@ struct Registration {
     provider: Option<String>,
     #[serde(default)]
     unsupported: Vec<String>,
+    #[serde(default)]
+    contributions: Vec<PluginContribution>,
 }
 
 #[derive(Clone)]
@@ -78,6 +140,16 @@ impl PythonPlugin {
     pub fn for_route(&self, chat: ProviderRoute) -> Self { Self(self.0.clone(), Some(chat)) }
 
     pub(crate) fn follow_active_route(&self) -> Self { Self(self.0.clone(), None) }
+
+    pub(crate) fn contribution_owner(&self) -> String {
+        let revision = &self.0.key;
+        let configuration = serde_json::to_string(&revision.env)
+            .expect("plugin environment contains strings");
+        crate::prompt_snapshot::identity(&[
+            "plugin contributions", self.id(), &revision.sha, &revision.revision.to_string(),
+            revision.python_package_generation.as_deref().unwrap_or_default(), &configuration,
+        ])
+    }
 
     /// Associate nested inference with the session that issued a callback.
     pub async fn request_for_chat(&self, chat: Config, method: &str, params: Value) -> Result<Value> {
@@ -157,7 +229,7 @@ struct Activation {
 struct Running {
     worker: Worker,
     connection: Mcp,
-    described: Mutex<Option<Registration>>,
+    described: Mutex<Registration>,
 }
 
 impl Running {
@@ -169,10 +241,10 @@ impl Running {
         match described {
             Ok(reply) => {
                 let registration: Registration = serde_json::from_value(reply?).context("Invalid plugin registration")?;
-                *self.described.lock().await = Some(registration.clone());
+                *self.described.lock().await = registration.clone();
                 Ok(registration)
             }
-            Err(_) => self.described.lock().await.clone().context("The plugin is busy"),
+            Err(_) => Ok(self.described.lock().await.clone()),
         }
     }
 }
@@ -362,6 +434,7 @@ impl PluginRuntime {
                 provider: None,
                 issue: candidate.policy_issue.or_else(|| (!installed.enabled).then(|| "Plugin is disabled".into())),
                 unsupported: vec![],
+                contributions: vec![],
                 handle: None,
             };
             if candidate.exclusive {
@@ -377,6 +450,7 @@ impl PluginRuntime {
                         status.commands = registration.commands;
                         status.provider = registration.provider;
                         status.unsupported = registration.unsupported;
+                        status.contributions = registration.contributions;
                         status.handle = Some(PythonPlugin(slot, None));
                     }
                     Err(error) => status.issue = Some(error.to_string()),
@@ -571,15 +645,20 @@ impl Activation {
         *worker_slot = Some(worker.clone());
         drop(worker_slot);
         let plugin_prefix = prefix(&self.id);
-        let connection = match tokio::select! {
+        let (connection, registration) = match tokio::select! {
             _ = self.startup_cancel.cancelled() => {
                 worker.stop_and_wait().await.context("Could not stop a revoked Python plugin startup")?;
                 *self.worker.lock().await = None;
                 anyhow::bail!("Plugin activation has ended");
             }
-            result = Mcp::connect_plugin(worker.clone(), &plugin_prefix) => result,
+            result = async {
+                let connection = Mcp::connect_plugin(worker.clone(), &plugin_prefix).await?;
+                let description = worker.request("hermes/describe", json!({})).await?;
+                let registration = serde_json::from_value(description).context("Invalid plugin registration")?;
+                Ok::<_, anyhow::Error>((connection, registration))
+            } => result,
         } {
-            Ok(connection) => connection,
+            Ok(started) => started,
             Err(error) => {
                 worker.stop_and_wait().await.context("Could not stop a failed Python plugin startup")?;
                 *self.worker.lock().await = None;
@@ -591,7 +670,7 @@ impl Activation {
             *self.worker.lock().await = None;
             anyhow::bail!("Plugin activation has ended");
         }
-        Ok(Running { worker, connection, described: Mutex::new(None) })
+        Ok(Running { worker, connection, described: Mutex::new(registration) })
     }
 
     async fn bridge(&self, runtime: &PluginRuntime) -> Result<Mcp> {

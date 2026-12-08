@@ -10,6 +10,7 @@ import sys
 import threading
 import types
 from contextlib import nullcontext, suppress
+from enum import Enum
 
 # The protocol owns stdout; anything a plugin prints goes to stderr.
 sys.stdout = sys.stderr
@@ -132,6 +133,30 @@ _MEMORY_METHODS = {
     "on_turn_start", "system_prompt_block", "prefetch", "recall_status", "get_tool_schemas",
     "handle_tool_call", "sync_turn", "queue_prefetch", "on_session_end",
 }
+_BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill", "prompt"}
+
+
+class ContributionKind(str, Enum):
+    TOOL = "tool"
+    COMMAND = "command"
+    HOOK = "hook"
+    PROVIDER = "provider"
+    PLATFORM = "platform"
+    CONTEXT_REFERENCE = "context_reference"
+    SYSTEM_PROMPT_SECTION = "system_prompt_section"
+    UNLOAD = "unload"
+
+
+def _valid_identifier(value, limit=128):
+    return (isinstance(value, str) and 0 < len(value) <= limit
+            and all(ch in "abcdefghijklmnopqrstuvwxyz0123456789._-" for ch in value))
+
+
+def _discard_identity(items, entry):
+    for index, item in enumerate(items):
+        if item is entry:
+            del items[index]
+            break
 
 
 class PluginRegistration:
@@ -205,6 +230,11 @@ class PluginHost:
         self._unsupported = set()
         self._sessions = {}
         self._provider = None
+        self._platforms = {}
+        self._references = {}
+        self._prompt_sections = {}
+        self._registrations = []
+        self._module = None
         self._closed = False
         self._host_version = version
         if service is not None:
@@ -212,8 +242,28 @@ class PluginHost:
 
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
+        self._module = f"hermes_plugins.{module_name}"
         self._register = load(plugin_dir, module_name).register
         call(self._register, (self,), {})
+
+    def _track(self, kind, key, release):
+        registration = PluginRegistration(self.plugin_id, kind, key, release)
+        if self._closed:
+            registration.dispose()
+            raise RuntimeError("Plugin activation has ended")
+        self._registrations.append(registration)
+        return registration
+
+    def _add(self, registry, kind, key, value):
+        if key in registry:
+            raise ValueError(f"Duplicate {kind.value} contribution: {key}")
+        registry[key] = value
+
+        def remove():
+            if registry.get(key) is value:
+                del registry[key]
+
+        return self._track(kind, key, remove)
 
     def get_config(self, key, default=None):
         name = "".join(ch.upper() if ch.isascii() and ch.isalnum() else "_" for ch in key)
@@ -232,14 +282,17 @@ class PluginHost:
         if not name or not all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in name):
             raise ValueError(f"Tool name {name!r} must be letters, digits, _ or -")
         entry = (schema, handler, check_fn, [key for key in requires_env or [] if isinstance(key, str)], description)
-        self._tools.pop(name, None)
+        for previous in reversed(self._registrations):
+            if previous.kind == ContributionKind.TOOL and previous.key == name and previous.active:
+                previous.dispose()
+                break
         self._tools[name] = entry
 
         def remove():
             if self._tools.get(name) is entry:
                 del self._tools[name]
 
-        return PluginRegistration(self.plugin_id, "tool", name, remove)
+        return self._track(ContributionKind.TOOL, name, remove)
 
     def register_command(self, name, handler, description="", args_hint="", argument_mode=None):
         name = name.lower().strip().lstrip("/").replace(" ", "-")
@@ -257,23 +310,28 @@ class PluginHost:
         registrations.append(entry)
 
         def remove():
-            registrations.remove(entry)
-            if not registrations:
+            _discard_identity(registrations, entry)
+            if not registrations and self._commands.get(name) is registrations:
                 del self._commands[name]
 
-        return PluginRegistration(self.plugin_id, "command", name, remove)
+        return self._track(ContributionKind.COMMAND, name, remove)
 
     def register_hook(self, hook_name, callback, hold_stream=False):
         if hook_name not in _TOOL_HOOKS | _LIFECYCLE_HOOKS:
             self._unsupported.add(f"hook:{hook_name}")
             return None
+        if not callable(callback):
+            raise TypeError("Hook callback must be callable")
         entry = (hook_name, callback)
         self._hooks.append(entry)
-        return PluginRegistration(self.plugin_id, "hook", hook_name, lambda: self._hooks.remove(entry))
+        return self._track(ContributionKind.HOOK, hook_name, lambda: _discard_identity(self._hooks, entry))
 
     def on_unload(self, callback):
-        self._unloads.append(callback)
-        return PluginRegistration(self.plugin_id, "on_unload", "on_unload", lambda: self._unloads.remove(callback))
+        if not callable(callback):
+            raise TypeError("Unload callback must be callable")
+        entry = (callback,)
+        self._unloads.append(entry)
+        return self._track(ContributionKind.UNLOAD, "on_unload", lambda: _discard_identity(self._unloads, entry))
 
     def register_memory_provider(self, provider):
         if not callable(getattr(provider, "initialize", None)):
@@ -281,6 +339,37 @@ class PluginHost:
         if self._provider is not None:
             raise ValueError("Plugin already registered a memory provider")
         self._provider = provider
+        return self._track(ContributionKind.PROVIDER, "memory", lambda: setattr(self, "_provider", None))
+
+    def register_platform(self, name, label, adapter_factory, check_fn, validate_config=None,
+                          required_env=None, install_hint="", **options):
+        if not _valid_identifier(name):
+            raise ValueError("Platform name must be a lowercase identifier")
+        if not callable(adapter_factory) or not callable(check_fn):
+            raise TypeError("Platform factory and availability check must be callable")
+        if validate_config is not None and not callable(validate_config):
+            raise TypeError("Platform config validator must be callable")
+        entry = (label, adapter_factory, check_fn, validate_config, tuple(required_env or ()), install_hint)
+        return self._add(self._platforms, ContributionKind.PLATFORM, name, entry)
+
+    def register_context_reference(self, provider):
+        name = str(getattr(provider, "prefix", "")).strip().lower()
+        if not _valid_identifier(name, 64) or name in _BUILTIN_REFERENCES:
+            raise ValueError("Context reference requires a non-reserved lowercase prefix")
+        if not callable(getattr(provider, "expand", None)):
+            raise TypeError("Context reference provider must provide expand()")
+        return self._add(self._references, ContributionKind.CONTEXT_REFERENCE, name, provider)
+
+    def register_system_prompt_section(self, id, content, *, position="after_memory", max_chars=4000):
+        if not _valid_identifier(id):
+            raise ValueError("System prompt section id must be a lowercase identifier")
+        if not isinstance(content, str) and not callable(content):
+            raise TypeError("System prompt section content must be a string or callable")
+        if position != "after_memory":
+            raise ValueError("System prompt sections use the after_memory position")
+        if type(max_chars) is not int or not 1 <= max_chars <= 4000:
+            raise ValueError("System prompt section max_chars must be between 1 and 4000")
+        return self._add(self._prompt_sections, ContributionKind.SYSTEM_PROMPT_SECTION, id, (content, max_chars))
 
     def _scope(self, context):
         return self._compat.session_scope(context) if self._compat is not None else nullcontext()
@@ -310,6 +399,8 @@ class PluginHost:
         return {"tools": tools}
 
     def _call_tool(self, params, running=None):
+        if self._closed:
+            raise RuntimeError("Plugin activation has ended")
         name = params.get("name", "")
         entry = self._tools.get(name)
         if entry is None or not self._tool_available(entry):
@@ -328,9 +419,27 @@ class PluginHost:
         return {"content": [{"type": "text", "text": text}], "isError": failed}
 
     def _describe(self):
+        contributions = sorted({(entry.kind.value, entry.key) for entry in self._registrations
+                                if entry.active and entry.kind != ContributionKind.UNLOAD})
         return {"commands": [items[-1][0] for items in self._commands.values()],
                 "provider": str(getattr(self._provider, "name", self.plugin_id)) if self._provider is not None else None,
+                "contributions": [{"kind": kind, "key": key} for kind, key in contributions],
                 "unsupported": sorted(self._unsupported)}
+
+    def _render_prompt_section(self, params):
+        content, max_chars = self._prompt_sections[params["key"]]
+        with self._scope(params.get("context", {})):
+            if callable(content):
+                content = call(content, (types.MappingProxyType(params.get("context", {})),), {})
+        if not isinstance(content, str):
+            raise TypeError("System prompt section must produce a string")
+        return content[:max_chars]
+
+    def _expand_reference(self, params):
+        provider = self._references[params["key"]]
+        with self._scope(params.get("context", {})):
+            result = call(provider.expand, (params["target"],), {})
+        return result[:4000] if isinstance(result, str) else None
 
     def _command(self, params):
         name = params["name"]
@@ -429,17 +538,32 @@ class PluginHost:
         for session_id in list(self._sessions):
             try:
                 self._memory_close(session_id)
-            except Exception as exc:
+            except BaseException as exc:
                 errors.append(str(exc))
-        for callback in reversed(self._unloads[:]):
+        for (callback,) in reversed(self._unloads[:]):
             try:
                 call(callback, (), {})
+            except BaseException as exc:
+                errors.append(str(exc))
+        for registration in reversed(self._registrations):
+            try:
+                registration.dispose()
             except Exception as exc:
                 errors.append(str(exc))
+        self._registrations.clear()
+        self._register = None
+        if self._module is not None:
+            for name in list(sys.modules):
+                if name == self._module or name.startswith(f"{self._module}."):
+                    sys.modules.pop(name, None)
         if errors:
             raise RuntimeError("; ".join(errors))
 
     def _dispatch(self, method, params):
+        if method == "hermes/unload":
+            return self.close()
+        if self._closed:
+            raise RuntimeError("Plugin activation has ended")
         if method == "initialize":
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                     "capabilities": {"tools": {}, "experimental": {"hermes": {
@@ -453,6 +577,10 @@ class PluginHost:
             return self._call_tool(params)
         if method == "hermes/describe":
             return self._describe()
+        if method == "hermes/prompt.section":
+            return self._render_prompt_section(params)
+        if method == "hermes/context.reference":
+            return self._expand_reference(params)
         if method == "hermes/command":
             return self._command(params)
         if method == "hermes/hook":
@@ -465,8 +593,6 @@ class PluginHost:
             return self._memory_close(params["session_id"])
         if method == "hermes/history" and self._compat is not None:
             return self._compat.project(params)
-        if method == "hermes/unload":
-            return self.close()
         raise ValueError(f"Unsupported method: {method}")
 
     def prepare_tool(self):

@@ -30,6 +30,8 @@ flowchart LR
 
 The engine saves the system instructions and ordered tool definitions before a conversation's first model request for each acting profile and access scope. Later turns and gateway restarts reuse that snapshot. Recall, attachments and channel context follow the current turn. Owner-authored channel policy and explicitly selected skills can supply instructions for that request. Each tool call still needs a current implementation and permission to run. The private profile client can request a fresh snapshot at an idle boundary. Automatic transcript compaction preserves the snapshot while updating the conversation summary.
 
+Plugin prompt text joins this snapshot before the first model request. A fresh snapshot collects the current prompt sections and context reference registrations. A saved reference resolver can run only while its registered plugin generation is still active.
+
 The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, model, group, and transport together for native and nested inference. The [gateway](../crates/gateway/src/provider_catalog.rs) supplies the saved profile or session choice and fences queued work against changed endpoint authority. Each provider request shares classified recovery for a rejected managed credential or a short transient failure. The conversation driver checks a fallback's context window before sending and retains partial output in the terminal receipt when a turn stops.
 
 ## Reconnect and recover
@@ -37,6 +39,8 @@ The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, m
 - A client disconnect releases its connection. The gateway can continue a turn and serve a reconnecting client. Fetch a current session snapshot if the event cursor falls out of the replay window or belongs to a previous gateway instance.
 - Reopening a chat loads saved native admissions and turn history. A retry of a completed submission can return the original admission ID and terminal receipt. If the gateway can no longer prove the outcome of an in-flight admission, it marks it `unknown` and holds queued work. The attached native client can settle it using the admission and execution generation after checking any external effects. [Recovery procedure](local-runtime.md#recover-a-chat-without-resending)
 - Catalog and conversation writers have distinct locks. A busy conversation can return `session_busy` if another process still holds its exclusive conversation lock. [The restart test](../crates/gateway/tests/websocket.rs) exercises these client-facing contracts. Look for `native_turn_survives_reconnect_approval_and_restart_with_rust_history`.
+
+The engine reads `skills.index_desc_limit` from the active profile’s `config.yaml` when listing skills or checking a new description. The default is 60 characters and the maximum is 1024. Full skill reads preserve the original description. Existing descriptions remain usable after the setting changes.
 
 ## Dependency direction
 

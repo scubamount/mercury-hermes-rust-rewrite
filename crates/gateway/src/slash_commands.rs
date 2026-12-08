@@ -327,7 +327,7 @@ impl Shared {
                         .collect();
                     names.sort_unstable();
                     json!({"id":status.id,"title":status.title,"issue":status.issue,
-                    "unsupported":status.unsupported,"conflicts":names})
+                    "unsupported":status.unsupported,"conflicts":names,"contributions":status.contribution_catalog()})
                 })
                 .collect();
         }
@@ -621,6 +621,7 @@ mod tests {
             provider: None,
             issue: None,
             unsupported: Vec::new(),
+            contributions: Vec::new(),
             handle: None,
         }
     }

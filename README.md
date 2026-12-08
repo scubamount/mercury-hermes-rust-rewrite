@@ -10,15 +10,17 @@ Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRI
 
 | Platform | Download |
 | --- | --- |
-| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-macOS.zip) |
-| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-windows-AMD64.zip) |
-| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/linux-v0.2.0/Hermes-linux-x86_64.tar.gz) |
+| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-macOS.zip) |
+| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-windows-AMD64.zip) |
+| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-linux-x86_64.tar.gz) |
 
-The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debian package. The macOS and Windows links are for the `v0.1.0` prerelease. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). Future macOS and Windows releases will also include a disk image and an installer, respectively. **Settings › About** can look for a newer release, download it and check its checksum.
+The [build 783 prerelease](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.783) also provides a macOS disk image, a Windows installer and a Debian package. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). **Settings › About** can look for a newer release, download it and check its checksum.
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/0e554a5879c65ed90529bb162b073882e7e760bb).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/e9fefc5e3d525aba4de6cf1179351962bf6a440e).
+
+The pinned Core reads fixed-pool Dream journals in a profile's REL and PHY, including unfinished work saved before Mercury reopened the profile. Once the profile contains fixed-pool Dream records, it needs this Core revision or a compatible newer reader. To return to an older Mercury build, use a separate copy of a profile backup made before those records were written.
 
 To enable Perception for a Reliquary profile, configure General, Embedding and General Decision in Switchboard. Observation Contribution and Verify use the endpoint and model selected in **General Decision**. Perception waits when that route is unset. If you previously used the separate Perception picker, select a structured completion endpoint under General Decision. Mercury runs Perception on the profile’s writable General and project RELs. Enable **Private PHY Perception** to publish Observations in the active private PHY. Ordinary memory queries search Memories and current Observations across the chat’s assigned REL and active PHY using one ranked selection with exact owner-qualified references. Archive and Echo reads remain explicit REL operations.
 
@@ -95,7 +97,7 @@ python3 benchmarks/summarize.py
   - HUD mode with native frosted glass, idle fade and click-through;
   - quick entry (⌘⇧Space);
   - a desktop pet with AI pet generation.
-- **Voice:** dictation and voice conversation, recognized on this computer. macOS uses its own recognizer. Windows and Linux download one (faster-whisper, about 400 MB) the first time. The wake word uses the "hey hermes" model when the Python agent is installed.
+- **Voice:** dictation and conversation are recognized on this computer. Windows and Linux use the [built-in Rust recognizer](docs/native-voice.md), with a custom wake phrase if you turn listening on. macOS uses installed system speech recognition.
 - **Connections:** local and remote gateways (token or OAuth), SSH, Hermes Cloud discovery.
 
 [`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists every screen against the Electron app and says what is verified live, covered by tests, or only built.

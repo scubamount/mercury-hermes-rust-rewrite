@@ -217,10 +217,6 @@ fn candidates(
     Ok(rows)
 }
 
-fn message_count(history: &History) -> usize {
-    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
-}
-
 /// The listing row for one candidate. A chat whose transcript cannot be read is listed as
 /// unavailable: left out, it would make a page shorter than its total says and hide the chats after it.
 fn row(shared: &Shared, candidate: &Candidate) -> Value {

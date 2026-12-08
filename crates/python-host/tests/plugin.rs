@@ -249,6 +249,80 @@ fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
 }
 
 #[test]
+fn plugin_contributions_have_typed_registration_and_owned_disposal() {
+    let (_fixture, mut host) = launch_plugin(r#"
+class Memory:
+    name = "fixture-memory"
+    def initialize(self, session_id):
+        pass
+
+class Docs:
+    prefix = "docs"
+    async def expand(self, target):
+        return "fixture for " + target
+
+def register(ctx):
+    ctx.register_memory_provider(Memory())
+    ctx.register_platform("fixture", "Fixture", lambda config: config, lambda: True)
+    reference = ctx.register_context_reference(Docs())
+    section = ctx.register_system_prompt_section("purpose", lambda scope: scope["session_id"], max_chars=6)
+    ctx.register_hook("post_tool_call", lambda **kwargs: None)
+
+    def dispose(raw):
+        reference.dispose()
+        reference.dispose()
+        section.dispose()
+        return "disposed"
+
+    ctx.register_command("dispose", dispose)
+"#, false);
+    let metadata = host.request("hermes/describe", json!({}));
+    assert_eq!(metadata["result"]["contributions"], json!([
+        {"kind":"command","key":"dispose"},
+        {"kind":"context_reference","key":"docs"},
+        {"kind":"hook","key":"post_tool_call"},
+        {"kind":"platform","key":"fixture"},
+        {"kind":"provider","key":"memory"},
+        {"kind":"system_prompt_section","key":"purpose"}
+    ]));
+    let context = json!({"session_id":"chat-1234"});
+    assert_eq!(host.request("hermes/prompt.section", json!({"key":"purpose","context":context}))["result"], "chat-1");
+    assert_eq!(host.request("hermes/context.reference", json!({"key":"docs","target":"guide"}))["result"], "fixture for guide");
+    assert_eq!(host.request("hermes/command", json!({"name":"dispose"}))["result"], "disposed");
+    assert!(host.request("hermes/context.reference", json!({"key":"docs","target":"guide"}))["error"].is_object());
+    assert!(host.request("hermes/prompt.section", json!({"key":"purpose","context":context}))["error"].is_object());
+    let after = host.request("hermes/describe", json!({}));
+    assert_eq!(after["result"]["contributions"].as_array().unwrap().len(), 4);
+    host.expect_exit();
+}
+
+#[test]
+fn failed_activation_cleans_up_and_exposes_no_registrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("rollback");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+from pathlib import Path
+
+def register(ctx):
+    mark = Path(ctx.get_config("trace"))
+    ctx.on_unload(lambda: mark.write_text("cleaned"))
+    ctx.register_system_prompt_section("fixture", "private staged contribution")
+    ctx.register_hook("pre_tool_call", lambda **kwargs: {"action": "block"})
+    ctx.register_system_prompt_section("fixture", "duplicate section triggers rollback")
+"#).unwrap();
+    let trace = dir.path().join("trace");
+    let out = fixture_command(&dir, &plugin)
+        .env("PLUGIN_CONFIG_TRACE", &trace)
+        .stdin(Stdio::null())
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Duplicate system_prompt_section contribution"));
+    assert_eq!(std::fs::read_to_string(trace).unwrap(), "cleaned");
+}
+
+#[test]
 fn hook_transformations_preserve_json_text() {
     let (_dir, mut host) = launch_plugin(r#"
 import json

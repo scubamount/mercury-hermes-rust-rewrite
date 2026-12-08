@@ -1,0 +1,43 @@
+name: CI review
+# Keeps one comment on each pull request saying what failed and why: the failed tests, compiler
+# errors and missed mutants of each failed job, read from its log (scripts/ci-review-comment.sh).
+#
+# workflow_run always runs this file and its scripts from main, never from the pull request, and it
+# checks out nothing from the pull request. That is what makes its write token safe, for pull
+# requests from forks too: it only reads the API and edits a comment.
+on:
+  # zizmor flags workflow_run because a job that checks out or runs the triggering branch would run
+  # its code with this token. These jobs check out only main's scripts and read the API.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Build, Standards, Security]
+    # in_progress shows a failure while the rest still runs; completed gives the final word.
+    types: [in_progress, completed]
+permissions: {}
+# Each event rebuilds the whole comment from the API, so only the newest one for a commit matters.
+concurrency:
+  group: ci-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+jobs:
+  comment:
+    name: Update the CI review comment
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci-review-comment.sh
+            scripts/ci-failures.sh
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: scripts/ci-review-comment.sh "$REPO" "$HEAD_SHA" "$PR"

@@ -99,6 +99,13 @@ impl State {
         Ok(result)
     }
     pub(super) fn sharing(&self) -> bool { self.saved.answer == Some(Answer::Shared) }
+    pub(super) fn refresh_consent(&mut self) {
+        let Some(saved) = path().and_then(|file| read_saved(&file).ok()) else { return };
+        if saved.answer != self.saved.answer {
+            self.dialog = false;
+        }
+        self.saved = saved;
+    }
     /// The tray offers the question until it has an answer.
     pub(super) fn unanswered(&self) -> bool { self.saved.answer.is_none() }
 }
@@ -235,6 +242,24 @@ pub(super) fn dialog(app: &Hermes) -> Option<Element<'_, Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focusing_a_window_refreshes_settings_and_closes_an_answered_consent_prompt() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = path().unwrap();
+            app.usage_stats.dialog = true;
+            change_saved(&file, |saved| set_answer(saved, Answer::Shared)).unwrap();
+            let _ = app.update(Message::Notification(crate::notifications::Action::Focus(true)));
+            assert!(app.usage_stats.sharing());
+            assert!(!app.usage_stats.unanswered());
+            assert!(!app.usage_stats.dialog);
+            change_saved(&file, |saved| set_answer(saved, Answer::Declined)).unwrap();
+            let _ = app.update(Message::Notification(crate::notifications::Action::Focus(true)));
+            assert!(!app.usage_stats.sharing());
+            assert!(!app.usage_stats.unanswered());
+        });
+    }
 
     #[test]
     fn a_days_package_carries_only_the_install_the_machine_and_that_it_was_used() {

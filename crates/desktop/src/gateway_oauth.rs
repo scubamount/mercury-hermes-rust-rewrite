@@ -207,17 +207,31 @@ fn stored_tokens(root: &Path, base: &str) -> Result<Value, String> {
 }
 
 /// A non-secret, per-sign-in cache namespace. Old sign-ins are upgraded in place.
-pub(super) fn view_binding(root: &Path, base: &str) -> Result<String, String> {
+pub(super) fn view_identity(root: &Path, base: &str) -> Result<(String, bool), String> {
     let base = key(base);
     secret::prepare(root);
     let _lock = credential_files::lock(&store(root))?;
     let mut all = read(root).map_err(ReadError::message)?;
     let tokens = all.get_mut(&base).ok_or("Sign in to this gateway in Settings › Gateways.")?;
-    if let Some(binding) = tokens["view_binding"].as_str() { return Ok(binding.to_owned()); }
+    // Native PKCE sign-ins, including those saved before Cloud profiles were supported,
+    // use the stock protocol. Mercury's Google sign-ins already carry their own marker.
+    let stock = tokens["mercury"] != true;
+    if let Some(binding) = tokens["view_binding"].as_str() { return Ok((binding.to_owned(), stock)); }
     let binding = uuid::Uuid::new_v4().to_string();
     tokens["view_binding"] = json!(binding);
     write(root, &all)?;
-    Ok(binding)
+    Ok((binding, stock))
+}
+
+#[cfg(test)]
+pub(super) fn save_stock_fixture_login(root: &Path, base: &str) {
+    secret::prepare(root);
+    write(root, &SignIns::from([(key(base), json!({
+        "access_token": "stock-fixture",
+            "refresh_token": "stock-refresh-fixture",
+        "expires_at": now() + 3600,
+        "view_binding": "before-profile-routing"
+    }))])).unwrap();
 }
 
 pub(super) fn forget_withdrawn(root: &Path, base: &str, binding: &str) -> Result<(), String> {
@@ -324,11 +338,11 @@ mod tests {
         let base = "https://gateway.example";
         let first = json!({"access_token":"first", "view_binding":"first-login"});
         write(root.path(), &SignIns::from([(base.into(), first.clone())])).unwrap();
-        assert_eq!(view_binding(root.path(), base).unwrap(), "first-login");
+        assert_eq!(view_identity(root.path(), base).unwrap().0, "first-login");
         let second = json!({"access_token":"second", "view_binding":"second-login"});
         write(root.path(), &SignIns::from([(base.into(), second)])).unwrap();
         forget_withdrawn(root.path(), base, "first-login").unwrap();
-        assert_eq!(view_binding(root.path(), base).unwrap(), "second-login");
+        assert_eq!(view_identity(root.path(), base).unwrap().0, "second-login");
         forget_withdrawn(root.path(), base, "second-login").unwrap();
         assert_eq!(status(root.path(), base), Status::SignedOut);
     }
@@ -345,7 +359,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         write(root.path(), &SignIns::from([(base.clone(), json!({"access_token":"old", "refresh_token":"refresh", "expires_at":now()+3600, "view_binding":"binding"}))])).unwrap();
         assert_eq!(refresh_rejected(root.path(), &base, "old").await.unwrap(), "renewed");
-        assert_eq!(view_binding(root.path(), &base).unwrap(), "binding");
+        assert_eq!(view_identity(root.path(), &base).unwrap().0, "binding");
         assert_eq!(refresh_rejected(root.path(), &base, "old").await.unwrap(), "renewed");
     }
 

@@ -292,6 +292,8 @@ struct FakeProvider {
     address: std::net::SocketAddr,
     authorization: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     model: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -305,22 +307,52 @@ impl Drop for FakeProvider {
 struct Capture {
     authorization: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     model: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
-async fn completion(
-    axum::extract::State(capture): axum::extract::State<Capture>,
-    headers: axum::http::HeaderMap,
-    axum::Json(request): axum::Json<Value>,
-) -> axum::response::Response {
+fn capture_request(capture: &Capture, headers: &axum::http::HeaderMap, path: &str, request: &Value) {
     *capture.authorization.lock().unwrap() = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     *capture.model.lock().unwrap() = request["model"].as_str().map(str::to_owned);
+    *capture.session.lock().unwrap() = headers
+        .get("x-opencode-session")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    *capture.path.lock().unwrap() = Some(path.to_owned());
+}
+
+async fn completion(
+    axum::extract::State(capture): axum::extract::State<Capture>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::response::Response {
+    capture_request(&capture, &headers, uri.path(), &request);
     let body = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
+
+async fn response_completion(
+    axum::extract::State(capture): axum::extract::State<Capture>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::response::Response {
+    capture_request(&capture, &headers, uri.path(), &request);
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
     );
     (
         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
@@ -339,6 +371,8 @@ impl FakeProvider {
         let capture = Capture {
             authorization: Default::default(),
             model: Default::default(),
+            session: Default::default(),
+            path: Default::default(),
         };
         let state = capture.clone();
         let task = tokio::spawn(async move {
@@ -346,6 +380,9 @@ impl FakeProvider {
                 listener,
                 axum::Router::new()
                     .route("/v1/chat/completions", post(completion))
+                    // OpenCode Go's documented native paths on a custom proxy.
+                    .route("/openai/v1/chat/completions", post(completion))
+                    .route("/openai/v1/responses", post(response_completion))
                     .with_state(state),
             )
             .await
@@ -355,6 +392,8 @@ impl FakeProvider {
             address,
             authorization: capture.authorization,
             model: capture.model,
+            session: capture.session,
+            path: capture.path,
             task,
         }
     }
@@ -423,6 +462,158 @@ async fn the_next_turn_uses_the_provider_saved_over_the_gateway_rpc() {
         provider.model.lock().unwrap().as_deref(),
         Some("saved-model")
     );
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn opencode_go_remote_inference_sends_the_session_and_bare_model() {
+    use hermes_gateway::client::ClientMessage;
+
+    let provider = FakeProvider::start().await;
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+        .await
+        .unwrap();
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
+        .await
+        .unwrap();
+    let saved = gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}", provider.address),
+                "model": "opencode-go/kimi-k3",
+                "api_key": "go-remote-key",
+                "kind": "opencode_go",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["kind"], "opencode_go");
+
+    let mut events = gateway_client.subscribe();
+    let sid = gateway_client
+        .request("session.create", json!({"source":"gui"}))
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    gateway_client
+        .request(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"go-turn","text":"hello"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Ok(ClientMessage::Event(event)) = events.recv().await else {
+                continue;
+            };
+            if event["type"] == "message.complete" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        provider.authorization.lock().unwrap().as_deref(),
+        Some("Bearer go-remote-key")
+    );
+    assert_eq!(provider.model.lock().unwrap().as_deref(), Some("kimi-k3"));
+    assert!(provider
+        .session
+        .lock()
+        .unwrap()
+        .as_deref()
+        .is_some_and(|session| session.starts_with("ses_")));
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn opencode_go_remote_native_protocol_routes_to_responses() {
+    use hermes_gateway::client::ClientMessage;
+
+    let provider = FakeProvider::start().await;
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+        .await
+        .unwrap();
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
+        .await
+        .unwrap();
+    gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}", provider.address),
+                "model": "gpt-6-luna",
+                "api_key": "go-remote-key",
+                "kind": "opencode_go",
+                "protocol": "responses",
+                "api_base_url": format!("http://{}/openai/v1", provider.address),
+                "reasoning_field": "reasoning_content",
+                "reasoning_efforts": ["low", "high"],
+            }),
+        )
+        .await
+        .unwrap();
+    let current = gateway_client.request("provider.get", json!({})).await.unwrap();
+    assert_eq!(current["protocol"], "responses");
+    assert_eq!(current["reasoning_field"], "reasoning_content");
+    assert_eq!(current["reasoning_efforts"], json!(["low", "high"]));
+
+    let mut events = gateway_client.subscribe();
+    let sid = gateway_client
+        .request("session.create", json!({"source":"gui"}))
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    gateway_client
+        .request(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"go-native-turn","text":"hello"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Ok(ClientMessage::Event(event)) = events.recv().await else {
+                continue;
+            };
+            if event["type"] == "message.complete" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(provider.path.lock().unwrap().as_deref(), Some("/openai/v1/responses"));
+    assert_eq!(
+        provider.authorization.lock().unwrap().as_deref(),
+        Some("Bearer go-remote-key")
+    );
+    assert_eq!(provider.model.lock().unwrap().as_deref(), Some("gpt-6-luna"));
+    assert!(provider
+        .session
+        .lock()
+        .unwrap()
+        .as_deref()
+        .is_some_and(|session| session.starts_with("ses_")));
 
     gateway_client.close();
     gateway.shutdown().await.unwrap();

@@ -2,12 +2,13 @@
 //! local stdio process (Agent Plugins v1 `"type": "stdio"` servers).
 use anyhow::{Context, Result, bail, ensure};
 use crate::{plugin_worker::Worker, plugins::PluginAdmission};
-use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
-use reqwest::{Client, Url, header::ACCEPT};
+use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+mod http;
+use http::Http;
 
 const VERSION: &str = "2025-06-18";
 /// A server that answers nothing must not hold a turn forever. Tools may work for a while.
@@ -37,7 +38,7 @@ pub(crate) fn acknowledges_effect(message: &Value) -> bool {
 }
 
 enum Transport {
-    Http { client: Client, url: Url, token: Option<String>, headers: Vec<(String, String)>, session: Option<String>, runtime: tokio::runtime::Handle },
+    Http(Http),
     Stdio { child: tokio::process::Child, stdin: tokio::process::ChildStdin, lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>> },
     Plugin(Worker),
 }
@@ -94,11 +95,8 @@ impl Mcp {
     ) -> Result<Self> {
         let url=crate::connector::validated(url)?;
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Self { transport: Transport::Http { client, url, token, headers, session: None, runtime: tokio::runtime::Handle::current() }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
-    }
-
-    pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
-        Self::open_stdio(spec, prefix, None).await
+        let transport = Transport::Http(Http::new(client, url, token, headers));
+        Self { transport, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
     }
 
     pub(crate) async fn connect_installed_stdio(spec: Stdio, prefix: &str, admission: PluginAdmission) -> Result<Self> {
@@ -191,13 +189,8 @@ impl Mcp {
     }
 
     fn http_request(&self, method: reqwest::Method, initialized: bool) -> Option<reqwest::RequestBuilder> {
-        let Transport::Http { client, url, token, headers, session, .. } = &self.transport else { return None };
-        let mut req = client.request(method, url.clone()).header(ACCEPT, "application/json, text/event-stream");
-        if initialized { req = req.header("MCP-Protocol-Version", &self.version); }
-        for (name, value) in headers { req = req.header(name.as_str(), value.as_str()); }
-        if let Some(session) = session { req = req.header("Mcp-Session-Id", session); }
-        if let Some(token) = token { req = req.bearer_auth(token); }
-        Some(req)
+        let Transport::Http(http) = &self.transport else { return None };
+        Some(http.request(method, initialized.then_some(self.version.as_str())))
     }
 
     fn http(&self, body: Value) -> Option<reqwest::RequestBuilder> {
@@ -278,33 +271,12 @@ impl Mcp {
         } else {
             let response = self.http(body).context("No transport")?.send().await?;
             ensure!(response.status().is_success(), "MCP {method} returned HTTP {}", response.status());
-            if method == "initialize" && let Transport::Http { session, .. } = &mut self.transport {
-                *session = response.headers().get("Mcp-Session-Id").map(|h| h.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
+            let Transport::Http(http) = &mut self.transport else { bail!("No HTTP transport") };
+            if method == "initialize" {
+                http.session = response.headers().get("Mcp-Session-Id")
+                    .map(|header| header.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
             }
-            let sse = response.headers().get("Content-Type").and_then(|h| h.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
-            if sse {
-                let mut events = response.bytes_stream().eventsource();
-                let mut bytes = 0;
-                loop {
-                    let event = events.next().await.context("MCP stream closed without response")??;
-                    bytes += event.data.len();
-                    ensure!(bytes <= MAX_BYTES, "MCP response too large");
-                    let value: Value = serde_json::from_str(&event.data)?;
-                    if let Some(reply) = server_reply(&value) {
-                        self.notify_unbounded(reply).await?;
-                    }
-                    if value.get("id") == Some(&json!(id)) && value.get("method").is_none() { break value; }
-                }
-            } else {
-                let mut data = Vec::new();
-                let mut chunks = response.bytes_stream();
-                while let Some(chunk) = chunks.next().await {
-                    let chunk = chunk?;
-                    ensure!(data.len() + chunk.len() <= MAX_BYTES, "MCP response too large");
-                    data.extend_from_slice(&chunk);
-                }
-                serde_json::from_slice(&data).context("Invalid MCP JSON response")?
-            }
+            http.read(response, id, &self.version, self.admission.as_ref()).await?
         };
         self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
@@ -327,7 +299,7 @@ impl Mcp {
     }
     pub(crate) fn model_specs(&self) -> Vec<Value> {
         let mut credentials = Vec::new();
-        if let Transport::Http { token, headers, .. } = &self.transport {
+        if let Transport::Http(Http { token, headers, .. }) = &self.transport {
             credentials.extend(token.iter().cloned());
             for (name, value) in headers {
                 let name = name.to_ascii_lowercase();
@@ -383,6 +355,27 @@ impl Mcp {
         self.request("tools/call", json!({"name":tool["name"],"arguments":args})).await
     }
 
+    pub(crate) fn supports_parallel(&self, settings: &crate::settings::ProfileSettings) -> bool {
+        matches!(&self.transport, Transport::Http(http) if http.parallel(&self.version, settings))
+    }
+
+    pub(crate) fn prepare_parallel(&mut self, name: &str, args: Value) -> Result<ParallelCall> {
+        let Transport::Http(http) = &self.transport else { bail!("MCP needs Streamable HTTP") };
+        let tool = self.tools.get(name).context("Unknown MCP tool")?;
+        ensure!(args.is_object(), "MCP arguments must be an object");
+        let authority = self.authority.clone().context("Missing MCP profile authority")?;
+        self.next_id += 1;
+        Ok(ParallelCall {
+            http: http.clone(),
+            authority,
+            admission: self.admission.clone(),
+            version: self.version.clone(),
+            name: name.to_owned(),
+            id: self.next_id,
+            params: json!({"name":tool["name"],"arguments":args}),
+        })
+    }
+
     pub(crate) async fn refresh_tools(&mut self) -> Result<()> {
         let before = std::mem::take(&mut self.tools);
         if let Err(error) = self.list_tools().await {
@@ -394,9 +387,9 @@ impl Mcp {
 
     // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
     fn close_http(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        if !matches!(&self.transport, Transport::Http { session: Some(_), .. }) { return None; }
+        if !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
         let req = self.http_request(reqwest::Method::DELETE, true)?;
-        let Transport::Http { session, runtime, .. } = &mut self.transport else { return None };
+        let Transport::Http(Http { session, runtime, .. }) = &mut self.transport else { return None };
         session.take()?;
         let admission = self.admission.clone();
         Some(runtime.spawn(async move {
@@ -436,6 +429,8 @@ impl Mcp {
 impl Drop for Mcp {
     fn drop(&mut self) { drop(self.close_http()); } // Dropping a JoinHandle detaches the task.
 }
+
+pub(crate) use http::ParallelCall;
 
 #[cfg(test)]
 mod tests {
@@ -685,5 +680,132 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert_eq!(client.specs()[0]["function"]["name"],"mcp__echo");
         assert_eq!(client.call("mcp__echo",&json!({"value":"worked"})).await.unwrap()["content"][0]["text"],"worked");
         assert!(client.call("mcp__missing",&json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn parallel_http_calls_cancel_by_id_and_never_replay_an_expired_request() {
+        use axum::extract::State;
+        use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}};
+
+        #[derive(Default)]
+        struct Fixture {
+            calls: Mutex<Vec<(u32, String, String)>>,
+            opened: AtomicUsize,
+            started: tokio::sync::Notify,
+            sibling_started: tokio::sync::Notify,
+            release_sibling: tokio::sync::Notify,
+            cancelled: Mutex<Vec<u32>>,
+            cancel_seen: tokio::sync::Notify,
+        }
+        let fixture = Arc::new(Fixture::default());
+        let router = Router::new().route("/mcp", post(
+            |State(fixture): State<Arc<Fixture>>, headers: HeaderMap, Json(request): Json<Value>| async move {
+                let reply = |result| Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+                match request["method"].as_str().unwrap() {
+                    "initialize" => {
+                        let instance = fixture.opened.fetch_add(1, SeqCst) + 1;
+                        ([("Mcp-Session-Id", format!("fixture-{instance}"))],
+                            reply(json!({"protocolVersion":VERSION,"capabilities":{"tools":{}}}))).into_response()
+                    }
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => reply(json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]})).into_response(),
+                    "notifications/cancelled" => {
+                        fixture.cancelled.lock().unwrap().push(request["params"]["requestId"].as_u64().unwrap() as u32);
+                        fixture.cancel_seen.notify_one();
+                        StatusCode::ACCEPTED.into_response()
+                    }
+                    "tools/call" => {
+                        let text = request["params"]["arguments"]["text"].as_str().unwrap();
+                        let id = request["id"].as_u64().unwrap() as u32;
+                        let session = headers["mcp-session-id"].to_str().unwrap();
+                        fixture.calls.lock().unwrap().push((id, text.into(), session.into()));
+                        match text {
+                            "hold" => {
+                                fixture.started.notify_one();
+                                std::future::pending::<Response>().await
+                            }
+                            "sibling" => {
+                                fixture.sibling_started.notify_one();
+                                fixture.release_sibling.notified().await;
+                                reply(json!({"text":text})).into_response()
+                            }
+                            "expired" => StatusCode::NOT_FOUND.into_response(),
+                            "sse" => {
+                                let preceding = json!({
+                                    "jsonrpc":"2.0", "id":id + 100, "result":{"text":"another request"}
+                                });
+                                let saved = json!({"jsonrpc":"2.0","id":id,"result":{"text":text}});
+                                ([("content-type", "text/event-stream")],
+                                    format!("data: {preceding}\n\ndata: {saved}\n\n")).into_response()
+                            }
+                            _ => reply(json!({"text":text})).into_response(),
+                        }
+                    }
+                    method => panic!("unexpected MCP method {method}"),
+                }
+            }
+        ).delete(|| async { StatusCode::NO_CONTENT })).with_state(fixture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let profile = tempfile::tempdir().unwrap();
+        let profile_settings = json!({"mcp_server_settings":{(url.clone()):{
+            "supports_parallel_tool_calls":true,
+            "sampling":{"enabled":false},
+            "elicitation":{"enabled":false}
+        }}});
+        crate::settings::ProfileSettings::update(profile.path(), profile_settings.as_object().unwrap()).unwrap();
+        let current = Arc::new(AtomicBool::new(true));
+        let authority = current.clone();
+        let mut client = Mcp::connect(&url, None).await.unwrap()
+            .bound(profile.path(), "fixture".into(), move |_, _| authority.load(SeqCst));
+        let call = |client: &mut Mcp, text: &str| client.prepare_parallel("mcp__echo", json!({"text":text})).unwrap();
+        let mut held = Box::pin(call(&mut client, "hold").run());
+        let mut sibling = Box::pin(call(&mut client, "sibling").run());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                _ = fixture.started.notified() => {}
+                result = &mut held => panic!("unresolved call unexpectedly completed: {result:?}"),
+            }
+            tokio::select! {
+                _ = fixture.sibling_started.notified() => {}
+                result = &mut sibling => panic!("sibling completed before release: {result:?}"),
+            }
+        }).await.unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), fixture.cancel_seen.notified()).await.unwrap();
+        let held_id = fixture.calls.lock().unwrap().iter().find(|(_, text, _)| text == "hold").unwrap().0;
+        assert_eq!(*fixture.cancelled.lock().unwrap(), [held_id]);
+        fixture.release_sibling.notify_one();
+        assert_eq!(sibling.await.unwrap().unwrap()["text"], "sibling");
+
+        assert_eq!(call(&mut client, "sse").run().await.unwrap().unwrap()["text"], "sse");
+        let prepared = call(&mut client, "callbacks-enabled");
+        let mut changed = profile_settings.clone();
+        changed["mcp_server_settings"][&url]["sampling"]["enabled"] = json!(true);
+        crate::settings::ProfileSettings::update(profile.path(), changed.as_object().unwrap()).unwrap();
+        assert!(prepared.run().await.unwrap().is_none());
+        crate::settings::ProfileSettings::update(profile.path(), profile_settings.as_object().unwrap()).unwrap();
+
+        let prepared = call(&mut client, "revoked");
+        current.store(false, SeqCst);
+        assert!(prepared.run().await.unwrap().is_none());
+        current.store(true, SeqCst);
+
+        let expired = call(&mut client, "expired").run();
+        let independent = call(&mut client, "independent").run();
+        let (failure, ok) = tokio::join!(expired, independent);
+        assert!(failure.unwrap_err().to_string().contains("404"));
+        assert_eq!(ok.unwrap().unwrap()["text"], "independent");
+        assert_eq!(fixture.opened.load(SeqCst), 1);
+        client.close().await;
+        let mut reconnected = Mcp::connect(&url, None).await.unwrap()
+            .bound(profile.path(), "fixture".into(), |_, _| true);
+        assert_eq!(call(&mut reconnected, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
+        let calls = fixture.calls.lock().unwrap();
+        assert!(calls.iter().all(|(_, text, _)| !matches!(text.as_str(), "callbacks-enabled" | "revoked")));
+        assert_eq!(calls.iter().filter(|(_, text, _)| text == "expired").count(), 1);
+        assert!(calls.iter().any(|(_, text, session)| text == "fresh" && session == "fixture-2"));
+        server.abort();
     }
 }

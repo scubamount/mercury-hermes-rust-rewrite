@@ -3,6 +3,68 @@
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
 use super::*;
+#[cfg(test)]
+#[test]
+fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let dashboard = "https://stock.example";
+        let local = profiles::current_name();
+        app.chat.ready = false;
+        app.sessions = [("one", false), ("two", false), ("archived", true)].into_iter()
+            .map(|(id, archived)| remote::remote_summary(&root, "fixture", &serde_json::json!({
+                "id":id, "title":id, "archived":archived,
+            })).unwrap()).collect();
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == local).count(), 1);
+        assert!(labels.iter().any(|label| label == "OFFLINE"));
+        assert!(labels.iter().any(|label| label == "2 chats"));
+
+        app.connections.config.mode = connections::Mode::Cloud;
+        app.connections.config.url = dashboard.into();
+        let labels = element_texts(app.portal_sidebar());
+        assert!(!labels.contains(&"default".to_owned()));
+        app.connections.stock_profiles = vec![
+            remote::StockProfile { name: "worker".into(), model: Some("worker-model".into()) },
+        ];
+        let labels = element_texts(app.portal_sidebar());
+        assert!(labels.contains(&"worker-model".to_owned()));
+        assert!(!labels.contains(&"default".to_owned()));
+        app.connections.stock_profiles.push(remote::StockProfile {
+            name: "default".into(), model: Some("default-model".into()),
+        });
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == "default").count(), 1);
+        assert!(labels.contains(&"worker-model".to_owned()));
+        assert!(!labels.contains(&"default-model".to_owned()));
+
+        gateway_oauth::save_stock_fixture_login(&root, dashboard);
+        app.connections.config.mode = connections::Mode::Remote;
+        app.refresh_gateway_route();
+        assert!(app.chat.is_remote());
+        let _ = app.update(Message::Connection(connections::Action::StockProfile("worker".into())));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        let _ = app.update(Message::Connection(connections::Action::StockProfile("missing".into())));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == "worker").count(), 1);
+        assert!(labels.contains(&"default-model".to_owned()));
+        assert!(!labels.contains(&"worker-model".to_owned()));
+
+        for (url, result) in [(dashboard, Err("fixture failure".into())), ("https://elsewhere.example", Ok(()))] {
+            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(url.into(), result)));
+            assert_eq!(app.connections.stock_profile(), "worker");
+        }
+        let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+            format!("{dashboard}/"), Ok(()),
+        )));
+        assert!(app.connections.stock_profiles.is_empty());
+        assert_eq!(app.connections.stock_profile(), "default");
+    });
+}
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
@@ -18,6 +80,8 @@ const RAIL_BUTTON: f32 = 36.0;
 const RAIL_TOP: f32 = 70.0;
 /// --portal-rail-gap.
 const RAIL_GAP: f32 = 8.0;
+/// Between a rail button and its label, so the pointer on the button leaves the label readable.
+const RAIL_LABEL_GAP: f32 = 8.0;
 /// --portal-radius-frame.
 const FRAME_RADIUS: f32 = 15.0;
 /// The frame's top inset from the window edge, and its floor above the status band.
@@ -82,7 +146,13 @@ pub(super) fn mono() -> Font { Font::with_name("JetBrains Mono") }
 /// set in the mono face instead of faking the tracking with spaces the font cannot draw.
 pub(super) fn caption(label: &str) -> String { label.to_uppercase() }
 
+/// A square button on the global rail. Its label opens on its right, into the window.
 fn chrome_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, selected: bool, dark: bool, size: f32) -> Element<'a, Message> {
+    rail_button(glyph, label, message, selected, dark, size, tooltip::Position::Right)
+}
+
+/// A rail's square button. Its label opens on `label_side`, the side that faces into the window.
+fn rail_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, selected: bool, dark: bool, size: f32, label_side: tooltip::Position) -> Element<'a, Message> {
     let ink = roles::ink(dark, if selected { 1.0 } else { 0.4 });
     let face = button(container(icon(glyph, (size * 0.55) as u16, ink)).center_x(Fill).center_y(Fill)).width(size).height(size).padding(0)
         .on_press_maybe(message)
@@ -90,7 +160,7 @@ fn chrome_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, sele
             background: Some(roles::rail_fill(dark, if selected { 2 } else if matches!(status, button::Status::Hovered | button::Status::Pressed) { 1 } else { 0 }).into()),
             text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
-    tooltip(face, text(label).size(11), tooltip::Position::Right).into()
+    tooltip(face, text(label).size(11), label_side).gap(RAIL_LABEL_GAP).into()
 }
 
 /// portal-free-tier-sign-in.tsx: Figma 906:19409's brand-filled user button.
@@ -103,7 +173,7 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
             background: Some(if matches!(status, button::Status::Hovered | button::Status::Pressed) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
             text_color: Color::WHITE, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
-    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).into()
+    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
 }
 
 impl Hermes {
@@ -224,15 +294,15 @@ impl Hermes {
     fn developer_rail(&self) -> Element<'_, Message> {
         let dark = self.dark;
         let pane = |glyph: &'static str, label: &'static str, screen: Screen, which: RightPane| {
-            chrome_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0)
+            rail_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0, tooltip::Position::Left)
         };
         let rail = column![
             Space::new().height(18),
             pane("folder", "Files", Screen::Files, RightPane::Files),
             pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
             pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),
-            chrome_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0),
-            chrome_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0),
+            rail_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
+            rail_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
         ].spacing(10).align_x(Alignment::Center);
         mouse_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL)).on_press(Message::DragWindow).into()
     }
@@ -259,7 +329,13 @@ impl Hermes {
             head_button("search", "Search chats", Message::ToggleChatSearch),
         ].spacing(6).align_y(Alignment::Start);
 
-        let agent = profiles::current_name();
+        let stock = self.connections.config.mode == connections::Mode::Cloud
+            || self.chat.connection().is_some_and(|conn| conn.route.is_stock());
+        let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
+        let manage_agents = match stock {
+            true => None,
+            false => Some(Message::Navigate(Screen::Profiles)),
+        };
         let pill = agent.chars().take(3).collect::<String>().to_uppercase();
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
@@ -271,23 +347,23 @@ impl Hermes {
         if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
         let agent_pill = button(container(row![container(text(pill).size(11).font(mono())).padding([2, 6]).style(move |_| panel(roles::ink(dark, 0.08), 2.0, None)),
             icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 10])
-            .on_press(Message::Navigate(Screen::Profiles)).style(move |_, status| button::Style {
+            .on_press_maybe(manage_agents.clone()).style(move |_, status| button::Style {
                 background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
                 border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
         let actions = row![new_chat, container(Space::new().width(1).height(44)).style(move |_| panel(roles::ink(dark, 0.08), 0.0, None)), agent_pill];
 
         let agents = self.profiles.agents();
-        let count = agents.len().max(1);
+        let count = if stock { self.connections.stock_profiles.len() } else { agents.len().max(1) };
         let agents_head = row![
             button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
-                .on_press(Message::Navigate(Screen::Profiles)),
+                .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
             container(text(count.to_string()).size(11).font(mono()).color(shell_art::accent().ink(dark))).padding([1, 7])
                 .style(move |_| panel(roles::over(dark, shell_art::accent().fill(), 0.25), 9.0, None)),
-            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press(Message::Navigate(Screen::Profiles)),
+            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
-        let connected = self.library.is_some() && self.chat.ready;
+        let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
         let machine_head = row![
             container(Space::new().width(5).height(5)).style(move |_| panel(if connected { roles::online(dark) } else { quiet }, 3.0, None)),
             text(if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote machine" }).size(14).font(medium()),
@@ -297,10 +373,27 @@ impl Hermes {
         ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
         let mut machine = column![machine_head].spacing(6);
         let current_chats = self.sessions.iter().filter(|s| !s.archived).count();
-        machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
-        for other in agents.iter().filter(|a| a.name != agent) {
-            let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
-            machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
+        let show_selected = match (stock, connected) {
+            (true, false) => self.connections.stock_profiles.iter().any(|profile| profile.name == agent),
+            _ => true,
+        };
+        if show_selected {
+            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
+        }
+        if stock {
+            for other in self.connections.stock_profiles.iter().filter(|profile| profile.name != agent) {
+                machine = machine.push(self.agent_card(
+                    &other.name,
+                    other.model.as_deref().unwrap_or(""),
+                    false,
+                    Some(Message::Connection(connections::Action::StockProfile(other.name.clone()))),
+                ));
+            }
+        } else {
+            for other in agents.iter().filter(|a| a.name != agent) {
+                let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
+                machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
+            }
         }
         let machine = container(machine).padding(5).width(Fill).style(move |_| panel(roles::ink(dark, 0.02), 12.0, None));
 
@@ -491,15 +584,16 @@ impl Hermes {
         };
         let mode = self.profile_settings.saved.approval_mode.as_str();
         let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
                 .padding([2, 4]).style(quiet_button).on_press(Message::Statusbar(statusbar::Action::Approval)),
             Space::new().width(Fill),
-            pill(ui::short(self.models.model_label(&self.config), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
+            pill(ui::short(self.models.model_label(&shown), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
         ].spacing(6).align_y(Alignment::Center);
-        if self.models.current_model(&self.config).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
+        if reasoning::supports(self) {
             // The menu opens at the element carrying this id; without it the pill did nothing.
-            top = top.push(container(pill(self.models.reasoning_label(self.config.kind).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
+            top = top.push(container(pill(reasoning::label(self).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
         }
         let dictating = self.voice.recording && !self.voice.wake_listening;
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)

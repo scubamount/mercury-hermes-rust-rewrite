@@ -59,7 +59,6 @@ const LIMIT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 struct Server {
     gateway: String,
-    heartbeat_interval_ms: u64,
     incoming: mpsc::Sender<Wire>,
     writes: mpsc::Sender<Write>,
     counter: Arc<AtomicU64>,
@@ -160,17 +159,12 @@ impl Drop for Fixtures {
 
 impl Fixtures {
     async fn start() -> Self {
-        Self::start_with_heartbeat(5_000).await
-    }
-
-    async fn start_with_heartbeat(heartbeat_interval_ms: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (incoming, wires) = mpsc::channel(16);
         let (writes_tx, writes) = mpsc::channel(32);
         let transport = Server {
             gateway: format!("ws://{address}/"),
-            heartbeat_interval_ms,
             incoming,
             writes: writes_tx,
             counter: Arc::new(AtomicU64::new(500)),
@@ -306,7 +300,7 @@ async fn run_wire(state: Server, mut socket: WebSocket) {
     {
         return;
     }
-    let hello = json!({"op":10,"d":{"heartbeat_interval":state.heartbeat_interval_ms}});
+    let hello = json!({"op":10,"d":{"heartbeat_interval":5_000}});
     if socket
         .send(Message::Text(hello.to_string().into()))
         .await
@@ -978,7 +972,7 @@ async fn discord_auto_thread_uses_inline_only_for_a_definite_refusal() {
 async fn discord_missing_heartbeat_ack_resumes_then_invalid_session_reports_gap() {
     let root = tempfile::tempdir().unwrap();
     let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
-    let mut fixture = Fixtures::start_with_heartbeat(125).await;
+    let mut fixture = Fixtures::start().await;
     let gateway = model
         .gateway(root.path(), vec![fixture.configuration(root.path())])
         .await;
@@ -991,6 +985,8 @@ async fn discord_missing_heartbeat_ack_resumes_then_invalid_session_reports_gap(
     })
     .await;
     wire.to_bot.send(WireEvent::NoHeartbeatAcks).await.unwrap();
+    // A server-requested heartbeat starts the missing-ACK scenario on this socket.
+    wire.data(json!({"op":1,"d":null})).await;
 
     let mut resumed = fixture.wire().await;
     assert_eq!(resumed.authentication(6).await["d"]["seq"], 1);

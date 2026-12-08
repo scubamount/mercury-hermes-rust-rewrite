@@ -165,7 +165,11 @@ impl Library {
         Self::open(hermes_engine::Session::default_dir()?)
     }
 
-    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> { Self::open_holding(root, None) }
+
+    /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
+    /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
+    pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
         fs::create_dir_all(root.as_ref())
             .context("Could not create the native library directory")?;
         let root = fs::canonicalize(root.as_ref())
@@ -230,6 +234,10 @@ impl Library {
             Ok(())
         })?;
         library.finish_deletions()?;
+        // A rename binds the projection after it moves the folder. One interrupted in between
+        // leaves the profile named by its old folder, which the memory host refuses; the repair
+        // must not stop a profile from opening when the projection is damaged.
+        let _ = library.recover_projection_binding(held);
         Ok(library)
     }
 

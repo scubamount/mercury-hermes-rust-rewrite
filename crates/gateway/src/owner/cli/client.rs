@@ -5,7 +5,7 @@
 use crate::client::{ClientOptions, GatewayClient, TlsCertificate};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{env, fs, io::{IsTerminal, Write}, path::PathBuf, time::Duration};
+use std::{env, fs, io::{IsTerminal, Write}, path::{Path, PathBuf}, time::Duration};
 
 const USAGE: &str = "Mercury gateway client
 
@@ -24,6 +24,20 @@ Options:
 
 The token defaults to $HERMES_DASHBOARD_SESSION_TOKEN, then $HERMES_GATEWAY_TOKEN.
 The gateway URL defaults to $HERMES_GATEWAY_URL.";
+
+pub(super) fn resolve_token(token: Option<String>, token_file: Option<&Path>) -> Result<String> {
+    let token = match (token, token_file) {
+        (Some(_), Some(_)) => bail!("Use --token or --token-file, not both"),
+        (Some(token), None) => token,
+        (None, Some(path)) => fs::read_to_string(path)
+            .with_context(|| format!("Could not read gateway token file {}", path.display()))?,
+        (None, None) => env::var("HERMES_DASHBOARD_SESSION_TOKEN")
+            .or_else(|_| env::var("HERMES_GATEWAY_TOKEN"))
+            .context("Supply --token-file or set HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN")?,
+    };
+    ensure!(!token.trim().is_empty(), "The gateway token must not be empty");
+    Ok(token)
+}
 
 pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut url = env::var("HERMES_GATEWAY_URL").ok();
@@ -79,21 +93,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         .context("--url or HERMES_GATEWAY_URL is required")?
         .trim_end_matches('/')
         .to_owned();
-    let token = match (token, token_file) {
-        (Some(_), Some(_)) => bail!("Use --token or --token-file, not both"),
-        (Some(token), None) => token,
-        (None, Some(path)) => fs::read_to_string(&path)
-            .with_context(|| format!("Could not read {}", path.display()))?
-            .trim()
-            .to_owned(),
-        (None, None) => env::var("HERMES_DASHBOARD_SESSION_TOKEN")
-            .or_else(|_| env::var("HERMES_GATEWAY_TOKEN"))
-            .context(
-                "A token is required: use --token, --token-file or HERMES_DASHBOARD_SESSION_TOKEN",
-            )?,
-    };
-    let token = token.trim();
-    ensure!(!token.is_empty(), "The gateway token must not be empty");
+    let token = resolve_token(token, token_file.as_deref())?;
 
     let tls_pin = if url.starts_with("https://") && tls_ca.is_none() {
         let TlsCertificate { fingerprint, der, .. } = crate::client::probe_tls(&url)
@@ -125,7 +125,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         ..ClientOptions::default()
     });
     client
-        .connect_remote(&url, token)
+        .connect_remote(&url, token.trim())
         .await
         .context("Could not connect to the gateway")?;
     let response: Value = client

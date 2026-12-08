@@ -47,6 +47,8 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
+
 The engine stores the conversation's prompt snapshots in a private table keyed by conversation and execution scope. The table is created when a snapshot is first saved. Saved transcript summaries keep their existing format. Native chat and profile backups preserve the snapshots.
 
 Native admission receipts can retain the saved endpoint scope and model options for queued execution and background memory processing. Completed receipts can report the effective provider route. These records store route identifiers and scope checks alongside the transcript.

@@ -9,34 +9,47 @@ pub(super) enum Action{Open,Anchor(String,Option<Rectangle>),Close,Pick(&'static
 #[derive(Default)]
 pub(super) struct State{pub anchor:Option<Rectangle>,cursor:usize}
 pub(super) fn effective(app:&Hermes)->&str{
-    app.models.options.reasoning_effort.as_deref().unwrap_or(
-        if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+    app.composer_options().reasoning_effort.as_deref().unwrap_or(
+        if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
     match effort.unwrap_or("medium"){"default"=>"Default","none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
 }
-fn supports(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
-fn fast(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("service_tier"))}
+pub(super) fn label(app: &Hermes) -> &str {
+    if !app.chat.is_remote() { return app.models.reasoning_label(app.config.kind); }
+    let effort = effective(app);
+    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi && effort == "ultra" {
+        "Ultra"
+    } else {
+        short(Some(effort))
+    }
+}
+pub(super) fn supports(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
+fn fast(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
 fn allows_off(app:&Hermes)->bool{
-    if let Some(model) = app.models.current_model(&app.config)
+    if let Some(model) = app.composer_model()
         && !model.reasoning_efforts.is_empty() {
         return model.reasoning_efforts.iter().any(|level| level == "none");
     }
-    !app.config.model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
+    !app.composer_config().model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
 }
 fn levels(app:&Hermes)->Vec<(&'static str, &'static str)> {
-    let model = app.models.current_model(&app.config);
+    let model = app.composer_model();
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
     let mut levels = Vec::new();
-    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi {
         levels.push(("default", "Default"));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
     levels
 }
 /// Which model the open menu belongs to: a pick made for another model or group is dropped.
-pub(super) fn key(app:&Hermes)->String{format!("{}\n{}\n{}",app.config.base_url,app.config.model,app.models.options.provider_group.as_deref().unwrap_or_default())}
+pub(super) fn key(app: &Hermes) -> String {
+    let config = app.composer_config();
+    format!("{}\n{}\n{}\n{}", app.run_id, config.base_url, config.model,
+        app.composer_options().provider_group.as_deref().unwrap_or_default())
+}
 struct FindTrigger(Option<Rectangle>);
 impl Operation<Option<Rectangle>> for FindTrigger{
     fn traverse(&mut self,f:&mut dyn FnMut(&mut dyn Operation<Option<Rectangle>>)){f(self)}
@@ -56,19 +69,34 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
         Action::Close=>{app.reasoning.anchor=None;return iced::widget::operation::focus(super::COMPOSER_ID);}
         Action::Toggle if allows_off(app)=>{
             let value=if effective(app)=="none"{
-                if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+                if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
             }else{"none"};
             return update(app,Action::Pick(value));
         }
         action @ (Action::Pick(_)|Action::Fast) if supports(app) && !app.running && app.reasoning.anchor.is_some()=>{
-            let old=app.models.options.clone();
-            if let Action::Pick(level)=action{
-                let choices=levels(app);
-                if !(level=="none" && allows_off(app)) && !choices.iter().any(|(v,_)|*v==level){return Task::none();}
-                app.models.options.reasoning_effort=(level!="default").then(||level.into());
-                app.models.options.reasoning_object=app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning"));
-                app.reasoning.cursor=choices.iter().position(|(v,_)|*v==level).unwrap_or(0);
-            }else if fast(app){app.models.options.fast = !old.fast;}else{return Task::none();}
+            let mut desired = app.composer_options().clone();
+            let changes = if let Action::Pick(level) = action {
+                let choices = levels(app);
+                if !(level == "none" && allows_off(app)) && !choices.iter().any(|(value, _)| *value == level) {
+                    return Task::none();
+                }
+                desired.reasoning_effort = (level != "default").then(|| level.into());
+                desired.reasoning_object = app.composer_model().is_some_and(|model| model.supports("reasoning"));
+                app.reasoning.cursor = choices.iter().position(|(value, _)| *value == level).unwrap_or(0);
+                serde_json::json!({
+                    "reasoning_effort": desired.reasoning_effort,
+                    "reasoning_object": desired.reasoning_object,
+                })
+            } else if fast(app) {
+                desired.fast = !desired.fast;
+                serde_json::json!({ "fast": desired.fast })
+            } else {
+                return Task::none();
+            };
+            if app.chat.is_remote() {
+                return app.sync_selected_settings(changes.as_object().cloned());
+            }
+            let old = std::mem::replace(&mut app.models.options, desired);
             if let Err(error)=app.models.save_options(&app.config){
                 app.models.options=old;app.error(error);
             }else{app.models.reasoning=app.models.options.reasoning_effort.clone().unwrap_or_default();}
@@ -80,18 +108,32 @@ pub(super) fn keyboard(app:&mut Hermes,event:&keyboard::Event)->Option<Task<Mess
     if app.reasoning.anchor.is_none(){return None}
     if let keyboard::Event::KeyPressed{key:keyboard::Key::Named(k),..}=event{
         use keyboard::key::Named;
+        if matches!(k, Named::Escape | Named::Tab) {
+            return Some(update(app, Action::Close));
+        }
         let choices=levels(app);
-        let index=app.reasoning.cursor.min(choices.len()-1);
+        let Some(last) = choices.len().checked_sub(1) else { return Some(Task::none()); };
+        let index=app.reasoning.cursor.min(last);
         match k{
-            Named::Escape|Named::Tab=>return Some(update(app,Action::Close)),
             Named::ArrowDown=>app.reasoning.cursor=(index+1)%choices.len(),
             Named::ArrowUp=>app.reasoning.cursor=(index+choices.len()-1)%choices.len(),
-            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=choices.len()-1,
+            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=last,
             Named::Enter|Named::Space=>return Some(update(app,Action::Pick(choices[index].0))),
             _=>{}
         }
     }Some(Task::none())
 }
+
+fn effort_style(p: ui::Palette, index: usize, cursor: usize, status: button::Status) -> button::Style {
+    let highlighted = index == cursor || matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: highlighted.then_some(p.secondary.into()),
+        text_color: p.foreground,
+        border: Border { radius: 3.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 /// `below`: open under the trigger (the HUD's composer sits at the top of its band).
 pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Message>{
     let p=ui::palette(app.dark);let picked=effective(app);
@@ -100,17 +142,17 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         items=items.push(row![text("Thinking").size(13).width(Fill),toggler(picked!="none").size(17).on_toggle(|_|Message::Reasoning(Action::Toggle))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     if fast(app){
-        items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.models.options.fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
+        items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.composer_options().fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
     let choices=levels(app);
+    let cursor = app.reasoning.cursor;
     for (index,(id,label)) in choices.iter().enumerate(){
-        let selected=picked==*id;let hovered=index==app.reasoning.cursor;
-        let title=if selected && *id=="ultra" && app.config.kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
+        let selected=picked==*id;
+        let title=if selected && *id=="ultra" && app.composer_config().kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
-        items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id))).style(move|_,status|{
-            button::Style{background:(matches!(status,button::Status::Hovered|button::Status::Pressed)||hovered).then_some(p.secondary.into()),text_color:p.foreground,border:Border{radius:3.into(),..Default::default()},..Default::default()}
-        }));
+        items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id)))
+            .style(move |_, status| effort_style(p, index, cursor, status)));
     }
     let height=12.+14.+(if allows_off(app){28.}else{0.})+(if fast(app){28.}else{0.})+1.+15.+choices.len() as f32*27.+5.;
     let panel=container(items).width(208).style(move |_|container::Style{background:Some(p.card.into()),text_color:Some(p.foreground),border:Border{radius:6.into(),width:1.,color:p.border},..Default::default()});
@@ -118,4 +160,131 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message::Reasoning(Action::Close)),
         pin(opaque(panel)).x((bounds.x+bounds.width-208.).max(4.)).y(if below {bounds.y+bounds.height+6.} else {(bounds.y-height-8.).max(4.)})
     ].width(Fill).height(Fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_engine::{ProviderKind, models::Model};
+
+    #[test]
+    fn the_effort_style_highlights_keyboard_focus_hover_and_press() {
+        let p = ui::palette(true);
+        let resting = effort_style(p, 0, 1, button::Status::Active);
+        assert_eq!(resting.background, None);
+        assert_eq!(resting.text_color, p.foreground);
+        assert_eq!(resting.border.radius, 3.into());
+        for (index, status) in [(1, button::Status::Active), (0, button::Status::Hovered), (0, button::Status::Pressed)] {
+            assert_eq!(effort_style(p, index, 1, status).background, Some(p.secondary.into()));
+        }
+    }
+
+    #[test]
+    fn reasoning_menu_keyboard_wraps_and_applies_the_selected_effort() {
+        use keyboard::key::Named;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.model = "reasoning-model".into();
+            app.models.catalog = vec![Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                ..Default::default()
+            }];
+            app.reasoning.anchor = Some(Rectangle::default());
+            let press = |app: &mut Hermes, named| {
+                let key = keyboard::Key::Named(named);
+                assert!(keyboard(app, &keyboard::Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                    text: None, repeat: false,
+                }).is_some());
+            };
+            for (key, index) in [
+                (Named::ArrowUp, 2), (Named::ArrowDown, 0), (Named::ArrowDown, 1),
+                (Named::End, 2), (Named::Home, 0),
+            ] {
+                press(&mut app, key);
+                assert_eq!(app.reasoning.cursor, index, "{key:?}");
+            }
+            press(&mut app, Named::Enter);
+            assert_eq!(effective(&app), "low");
+            press(&mut app, Named::ArrowDown);
+            press(&mut app, Named::Space);
+            assert_eq!(effective(&app), "medium");
+            app.reasoning.cursor = usize::MAX;
+            press(&mut app, Named::ArrowDown);
+            assert_eq!(app.reasoning.cursor, 0);
+            press(&mut app, Named::Tab);
+            assert!(app.reasoning.anchor.is_none());
+        });
+    }
+
+    #[test]
+    fn the_menu_uses_catalog_efforts_and_checks_the_current_chat_before_applying() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.model = "reasoning-model".into();
+            app.models.catalog = vec![Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["reasoning".into()],
+                reasoning_efforts: vec!["high".into()],
+                ..Default::default()
+            }];
+            assert_eq!(effective(&app), "medium");
+            assert_eq!(levels(&app), [("high", "High")]);
+            assert!(!allows_off(&app));
+            assert!(!fast(&app));
+            let key_before_group = key(&app);
+            app.models.options.provider_group = Some("other".into());
+            assert_ne!(key(&app), key_before_group);
+            app.models.options.provider_group = None;
+            app.run_id += 1;
+            assert_ne!(key(&app), key_before_group);
+            let _ = update(&mut app, Action::Anchor(key_before_group, Some(Rectangle::default())));
+            assert!(app.reasoning.anchor.is_none());
+
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.reasoning.anchor = Some(Rectangle::default());
+            app.running = true;
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.running = false;
+            app.models.catalog[0].supported_parameters.clear();
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.models.catalog[0].supported_parameters.push("reasoning".into());
+            let _ = update(&mut app, Action::Fast);
+            assert!(!app.models.options.fast);
+            let _ = update(&mut app, Action::Toggle);
+            assert!(app.models.options.reasoning_effort.is_none());
+            let _ = update(&mut app, Action::Pick("none"));
+            assert!(app.models.options.reasoning_effort.is_none());
+
+            app.models.catalog[0].reasoning_efforts = vec!["none".into(), "medium".into()];
+            let _ = update(&mut app, Action::Pick("ultra"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "none");
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "medium");
+            app.config.kind = ProviderKind::CliProxyApi;
+            assert_eq!(levels(&app), [("default", "Default"), ("medium", "Medium")]);
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "none");
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "default");
+
+            app.models.catalog[0].reasoning_efforts.clear();
+            assert!(allows_off(&app));
+            app.config.model = "route/gpt-6.1-sol".into();
+            assert!(!allows_off(&app));
+        });
+    }
 }

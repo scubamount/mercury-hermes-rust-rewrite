@@ -173,25 +173,37 @@ pub(crate) async fn encode_voice(
     blocking(move || Ok(voice_codec::encode_voice_note(&wav)?.bytes)).await
 }
 
+/// WhatsApp marks bold `*x*`, italic `_x_` and strikethrough `~x~`. Only the delimiters of the
+/// Markdown's real emphasis are rewritten. Everything else, including code, `2 ** 3`, `snake__case`
+/// and unmatched markers, is sent exactly as written.
 fn format_text(text: &str) -> String {
-    let mut rendered = String::with_capacity(text.len());
-    let mut code = false;
-    for (index, section) in text.split('`').enumerate() {
-        if index != 0 {
-            rendered.push('`');
-            code = !code;
-        }
-        if code {
-            rendered.push_str(section);
-        } else {
-            rendered.push_str(
-                &section
-                    .replace("**", "*")
-                    .replace("__", "_")
-                    .replace("~~", "~"),
-            );
-        }
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut edits = Vec::new();
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+        let Event::Start(tag) = event else { continue };
+        let source = &text[range.clone()];
+        let (marker, width) = match tag {
+            Tag::Strong => ("*", 2),
+            Tag::Emphasis => ("_", 1),
+            Tag::Strikethrough => ("~", source.chars().take_while(|c| *c == '~').count()),
+            _ => continue,
+        };
+        // The parser emits these tags only for paired delimiters and spans both of them.
+        edits.push((range.start, range.start + width, marker));
+        edits.push((range.end - width, range.end, marker));
     }
+    edits.sort_unstable_by_key(|(start, ..)| *start);
+    let mut rendered = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, marker) in edits {
+        if start < copied {
+            continue;
+        }
+        rendered.push_str(&text[copied..start]);
+        rendered.push_str(marker);
+        copied = end;
+    }
+    rendered.push_str(&text[copied..]);
     rendered
 }
 
@@ -514,5 +526,21 @@ pub(crate) fn retry(after: Duration) -> DeliveryResult {
     DeliveryResult::Retryable {
         after,
         scope: hermes_gateway_core::messaging::RetryScope::Part,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_text;
+
+    #[test]
+    fn only_real_markdown_emphasis_is_rewritten_for_whatsapp() {
+        assert_eq!(format_text("**bold**, *italic*, _also_ and ~~gone~~"), "*bold*, _italic_, _also_ and ~gone~");
+        assert_eq!(format_text("***both*** and __é__ with ~one~ or ~~two~~"), "_*both*_ and *é* with ~one~ or ~two~");
+        for literal in ["2 ** 3 = 8", "snake__case", "a ~~ b", "x * y * z"] {
+            assert_eq!(format_text(literal), literal);
+        }
+        let code = "Use `**kwargs`:\n\n```js\nconst s = `**bold**`;\n```\nthen **done**.";
+        assert_eq!(format_text(code), "Use `**kwargs`:\n\n```js\nconst s = `**bold**`;\n```\nthen *done*.");
     }
 }

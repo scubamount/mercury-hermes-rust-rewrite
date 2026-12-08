@@ -105,6 +105,7 @@ impl Shared {
         };
         if view.running
             || session.processes.has_running_jobs()
+            || session.delegations.has_running_jobs()
             || view
                 .authority
                 .receipts

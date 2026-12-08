@@ -118,15 +118,16 @@ impl Shared {
     async fn settle_admitted_work(&self) {
         loop {
             let turns_running = lock(&self.turns).iter().any(|turn| !turn.is_finished());
-            let approvals_pending = self
+            let sessions_busy = self
                 .sessions
                 .lock()
                 .await
                 .values()
-                .any(|session| !lock(&session.view).approvals.is_empty());
+                .any(|session| !lock(&session.view).approvals.is_empty()
+                    || session.delegations.has_running_jobs());
             let webhooks_pending = !self.webhook_watches.lock().await.is_empty();
             if !turns_running
-                && !approvals_pending
+                && !sessions_busy
                 && !webhooks_pending
                 && self.admitted_operations.is_empty()
                 && self.drain_scheduler_pending().is_ok_and(|busy| !busy)

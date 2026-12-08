@@ -1,4 +1,5 @@
 use super::*;
+use crate::messaging::media::PreparedAudio;
 use std::{
     io::Cursor,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -78,6 +79,35 @@ fn add_attachment(input: &mut InboundEvent, attachment: AttachmentRef) {
         panic!("expected a message");
     };
     message.attachments.push(attachment);
+}
+
+#[tokio::test]
+async fn unavailable_native_speech_keeps_an_authorized_voice_note_as_an_attachment() {
+    if std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some() {
+        return;
+    }
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("speech-models"), b"blocked model directory").unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "unavailable-native-speech", true);
+    let _gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    let ingress = push.ready().await;
+    let recording = wav(1);
+    let grant = ingress
+        .authorize_adapter_media(
+            MediaSource::from(&dm("voice-note", "destination", "")),
+            manifest("voice.wav", recording.len(), None),
+            MediaPurpose::VoiceNote,
+            LEASE,
+            recording.len(),
+        )
+        .await
+        .unwrap();
+    let result = ingress
+        .prepare_adapter_audio(grant, None, || async { Ok(Cursor::new(recording)) }, |wav| Ok(wav.to_vec()))
+        .await
+        .unwrap();
+    assert!(matches!(result, PreparedAudio::Attachment(_)));
 }
 
 #[tokio::test]

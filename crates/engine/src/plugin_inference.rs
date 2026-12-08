@@ -76,11 +76,17 @@ async fn complete(home: &Path, chat: Option<&ProviderRoute>, kwargs: &Value) -> 
         "Structured inference request exceeds bounds");
     let name = kwargs["schema_name"].as_str().filter(|name| !name.is_empty() && name.len() <= 128)
         .context("Expected a schema name")?;
-    let options = GenerationOptions {
+    let mut options = GenerationOptions {
         temperature: kwargs["temperature"].as_f64(),
         max_output_tokens: kwargs["max_tokens"].as_u64().map(u32::try_from).transpose()?,
         ..Default::default()
     };
+    // A plugin call inherits the chat's native route and conversation session instead of
+    // silently sending a Responses/Messages model to Chat Completions under a new identity.
+    options.fill_native_route(&chat.native);
+    if options.session_id.is_empty() {
+        options.session_id.clone_from(&chat.session_id);
+    }
     let inference = CompletionInference::with_route_options(home, chat, &InferenceTarget::Chat, None, options)
         .await.map_err(|_| anyhow::anyhow!("inference_unavailable"))?;
     let parsed = inference.complete_json(&system, &input, name, schema).await

@@ -4,7 +4,26 @@ use reliquary_governance::{
     MemberId, PolicyCatalog, PolicyChange, PolicyMutation, PolicyRevision, ProfileConfig,
     ProfileId, RequestId, ScopeDefinition, ScopeId, ScopeKind, VerifiedIdentity,
 };
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn catalog_path(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .context("The Teams catalog path needs a filename")?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Resolve directory aliases without following a symlink at the catalog filename.
+    Ok(directory
+        .canonicalize()
+        .context("Could not resolve the Teams catalog directory")?
+        .join(name))
+}
 
 pub fn load(path: &Path) -> Result<Option<PolicyCatalog>> {
     match fs::symlink_metadata(path) {
@@ -13,9 +32,10 @@ pub fn load(path: &Path) -> Result<Option<PolicyCatalog>> {
                 metadata.file_type().is_file(),
                 "The Teams catalog must be a regular file"
             );
+            let path = catalog_path(path)?;
             Ok(Some(PolicyCatalog::open(
-                path,
-                PolicyCatalog::profile_at(path)?,
+                &path,
+                PolicyCatalog::profile_at(&path)?,
             )?))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -31,6 +51,7 @@ pub fn initialize(
     profile: ProfileId,
     general: ScopeId,
 ) -> Result<PolicyCatalog> {
+    let path = catalog_path(path)?;
     let directory = path
         .parent()
         .context("The Teams catalog path needs a parent")?;
@@ -67,7 +88,57 @@ pub fn initialize(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
     }
-    ensure!(!path.exists(), "A Teams policy catalog is already present");
-    fs::rename(staged, path)?;
-    Ok(PolicyCatalog::open(path, profile)?)
+    match fs::symlink_metadata(&path) {
+        Ok(_) => anyhow::bail!("A Teams policy catalog is already present"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not check the Teams policy catalog"),
+    }
+    fs::rename(staged, &path)?;
+    Ok(PolicyCatalog::open(&path, profile)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initializes_only_after_checking_the_catalog_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("invalid\0.sqlite3");
+        let issuer = "https://accounts.google.com";
+        let owner = VerifiedIdentity::from_verified_claims(issuer, "owner");
+        let error = initialize(&path, issuer, owner, ProfileId::new(), ScopeId::from_bytes([1; 16]))
+            .err()
+            .expect("the catalog filename is invalid");
+        assert_eq!(error.to_string(), "Could not check the Teams policy catalog");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_accepts_directory_aliases_and_rejects_catalog_file_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile_dir = root.path().join("profile");
+        fs::create_dir(&profile_dir).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&profile_dir, &alias).unwrap();
+        let path = alias.join("governance.sqlite3");
+        let issuer = "https://accounts.google.com";
+        let owner = VerifiedIdentity::from_verified_claims(issuer, "owner");
+        let profile = ProfileId::new();
+        let general = ScopeId::from_bytes([1; 16]);
+
+        initialize(&path, issuer, owner.clone(), profile, general).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().profile(), profile);
+
+        let linked_file = alias.join("linked.sqlite3");
+        symlink(&path, &linked_file).unwrap();
+        assert!(load(&linked_file).is_err());
+
+        let dangling_file = alias.join("dangling.sqlite3");
+        symlink("missing.sqlite3", &dangling_file).unwrap();
+        assert!(initialize(&dangling_file, issuer, owner, profile, general).is_err());
+        assert!(fs::symlink_metadata(&dangling_file).unwrap().is_symlink());
+    }
 }

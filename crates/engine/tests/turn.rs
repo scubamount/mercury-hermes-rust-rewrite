@@ -143,6 +143,169 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     server.abort();
 }
 
+#[tokio::test]
+async fn plugin_prompt_and_context_contributions_follow_the_session_snapshot_and_live_owner() {
+    use hermes_engine::native_memory::{MemoryQuery, MemoryRequest, MemorySelection, MemoryTool};
+    use hermes_engine::plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource};
+    use hermes_engine::settings::ProfileSettings;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    if plugins::python_host().is_none() {
+        return; // This integration also runs against the packaged host in the workspace build.
+    }
+    fn install(root: &Path, revision: u64, tag: &str) {
+        let checkout = root.join("plugins/contributor");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("plugin.yaml"), "name: contributor\nversion: 1.0.0\n").unwrap();
+        std::fs::write(checkout.join("__init__.py"), format!(r#"
+import asyncio
+import os
+from pathlib import Path
+
+data = Path(os.environ["PLUGIN_DATA"])
+
+class Reference:
+    prefix = "guide"
+    async def expand(self, target):
+        if target == "hold":
+            (data / "reference-entered").write_text("entered")
+            while not (data / "reference-release").exists():
+                await asyncio.sleep(0.01)
+            return "revoked-reference-output"
+        return "doc-{tag}:" + target
+
+def excess_section(context):
+    (data / "excess-section-called").write_text("called")
+    return "section past the budget"
+
+def register(ctx):
+    ctx.register_context_reference(Reference())
+    if "{tag}" == "bounded":
+        ctx.register_system_prompt_section("first", "x" * 4000)
+        ctx.register_system_prompt_section("second", "y" * 4000)
+        ctx.register_system_prompt_section("third", excess_section)
+    else:
+        ctx.register_system_prompt_section("profile-rules", "{tag}-frozen-section")
+"#)).unwrap();
+        let source = PluginSource::from_catalog(&CatalogEntry {
+            repo: "https://example.test/fixtures/contributor".into(),
+            sha: format!("{revision:040x}"),
+            ..Default::default()
+        }).unwrap();
+        let generation = format!("generation-{revision:016x}");
+        let packages = root.join("plugin-data/contributor/python-package-generations").join(&generation);
+        std::fs::create_dir_all(&packages).unwrap();
+        let installed = Installed {
+            name: "contributor".into(), sha: source.commit.clone(), enabled: true, revision,
+            servers: vec!["python".into()],
+            python_package_generation: Some(generation),
+            provenance: Some(PluginProvenance::capture(source, &checkout, &[], Some(&packages)).unwrap()),
+            ..Default::default()
+        };
+        std::fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[installed]).unwrap()).unwrap();
+    }
+
+    async fn record(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        requests.lock().unwrap().push(body);
+        model_reply(json!({"content":"ready"}), "stop")
+    }
+    #[derive(Default)]
+    struct MemoryProbe(AtomicUsize);
+    impl MemoryQuery for MemoryProbe {
+        fn tools(&self) -> Vec<MemoryTool> { vec![] }
+        fn invoke(&self, _: MemoryRequest, _: &Config) -> anyhow::Result<MemorySelection> {
+            anyhow::bail!("fixture did not request memory tools")
+        }
+        fn context_notice(&self, _: &str, _: &Config) -> anyhow::Result<Option<String>> {
+            self.0.fetch_add(1, SeqCst);
+            Ok(None)
+        }
+    }
+    let profile = tempdir().unwrap();
+    let requests = Requests::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(record)).with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let config = Config { base_url, model:"contribution-fixture".into(), api_key:String::new(),
+        kind: Default::default(), cliproxyapi: None };
+    let (events, _messages) = async_channel::unbounded::<Event>();
+    let assert_model = |index: usize, prompt: &str, context: Option<&str>| {
+        let requests = requests.lock().unwrap();
+        let request = &requests[index];
+        assert!(request["messages"][0]["content"].as_str().unwrap().contains(prompt));
+        if let Some(context) = context {
+            assert!(request["messages"].to_string().contains(context));
+        }
+    };
+
+    install(profile.path(), 1, "first");
+    let path = profile.path().join("first-chat");
+    let mut first = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    let memory = Arc::new(MemoryProbe::default());
+    first.set_native_memory(true, Some(memory.clone()));
+    first.turn(config.clone(), "Start a chat".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(0, "first-frozen-section", None);
+    assert_eq!(memory.0.load(SeqCst), 1);
+    first.set_native_memory(true, Some(memory.clone()));
+    first.turn(config.clone(), "Read @guide:one and @guide:also".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(1, "first-frozen-section", Some("doc-first:one"));
+    assert!(first.history().turns[1].context.contains("doc-first:also"));
+    assert_eq!(memory.0.load(SeqCst), 1, "an explicit plugin reference excludes automatic recall");
+
+    install(profile.path(), 2, "second");
+    first.turn(config.clone(), "Read @guide:two".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(2, "first-frozen-section", None);
+    assert!(!first.history().turns[2].context.contains("doc-second:two"));
+
+    let path = profile.path().join("second-chat");
+    let mut second = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    second.turn(config.clone(), "Read @guide:three".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(3, "second-frozen-section", Some("doc-second:three"));
+
+    let path = profile.path().join("restricted-chat");
+    let mut restricted = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    restricted.run_controlled_turn(
+        config.clone(), Default::default(), "Read @guide:restricted".into(), vec![],
+        events.clone(), CancellationToken::new(), hermes_engine::TurnControls { restricted: true, ..Default::default() },
+    ).await.unwrap();
+    assert!(!requests.lock().unwrap()[4]["messages"].to_string().contains("second-frozen-section"));
+    assert!(!restricted.history().turns[0].context.contains("doc-second:restricted"));
+
+    let data = profile.path().join("plugin-data/contributor");
+    let revoke = async {
+        while !data.join("reference-entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ProfileSettings::update(profile.path(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+        std::fs::write(data.join("reference-release"), "release").unwrap();
+    };
+    let (turn, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            second.turn(config.clone(), "Read @guide:hold".into(), events.clone(), CancellationToken::new()),
+            revoke,
+        )
+    }).await.unwrap();
+    turn.unwrap();
+    assert_model(5, "second-frozen-section", None);
+    assert!(!second.history().turns[1].context.contains("revoked-reference-output"));
+    ProfileSettings::update(profile.path(), json!({"mcp_tools":true}).as_object().unwrap()).unwrap();
+
+    plugins::set_enabled(profile.path(), "contributor", false).unwrap();
+    second.turn(config.clone(), "Read @guide:four".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(6, "second-frozen-section", None);
+    assert!(!second.history().turns[2].context.contains("doc-second:four"));
+
+    install(profile.path(), 3, "bounded");
+    let path = profile.path().join("bounded-chat");
+    let mut bounded = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    bounded.turn(config, "Start a chat".into(), events, CancellationToken::new()).await.unwrap();
+    assert_model(7, &format!("{}\n\n{}", "x".repeat(4000), "y".repeat(3998)), None);
+    assert!(!data.join("excess-section-called").exists());
+    server.abort();
+}
+
 #[derive(Clone, Copy)]
 enum McpTurnModel { Complete, Fail, ToolRounds, Hold }
 
@@ -235,6 +398,165 @@ async fn mcp_turn_fixture(
 async fn assert_one_delete(state: &McpTurnState) {
     tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
     assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[derive(Clone)]
+struct ParallelMcpFixture {
+    version: &'static str,
+    session: bool,
+    calls: Requests,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+    discoveries: Arc<std::sync::atomic::AtomicUsize>,
+    overlap: Option<Arc<tokio::sync::Barrier>>,
+}
+
+async fn parallel_mcp(
+    State(fixture): State<ParallelMcpFixture>, headers: HeaderMap, Json(request): Json<Value>,
+) -> Response {
+    use std::sync::atomic::Ordering::SeqCst;
+    let reply = |result| json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+    match request["method"].as_str().unwrap() {
+        "initialize" => {
+            let mut response = Json(reply(json!({
+                "protocolVersion":fixture.version, "capabilities":{"tools":{}}
+            }))).into_response();
+            if fixture.session {
+                response.headers_mut().insert("mcp-session-id", "parallel-session".parse().unwrap());
+            }
+            response
+        }
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            assert_eq!(fixture.active.load(SeqCst), 0, "discovery overlapped tool execution");
+            fixture.discoveries.fetch_add(1, SeqCst);
+            Json(reply(json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}))).into_response()
+        }
+        "tools/call" => {
+            assert_eq!(headers.get("mcp-session-id").and_then(|header| header.to_str().ok()),
+                fixture.session.then_some("parallel-session"));
+            fixture.calls.lock().unwrap().push(request.clone());
+            let active = fixture.active.fetch_add(1, SeqCst) + 1;
+            fixture.peak.fetch_max(active, SeqCst);
+            if let Some(barrier) = fixture.overlap {
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await.unwrap();
+            }
+            if request["params"]["arguments"]["label"] == "first" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            fixture.active.fetch_sub(1, SeqCst);
+            let label = &request["params"]["arguments"]["label"];
+            let result = if label == "second" { label.clone() } else {
+                json!({"content":[{"type":"text","text":label}]})
+            };
+            Json(reply(result)).into_response()
+        }
+        method => panic!("unexpected MCP method {method}"),
+    }
+}
+
+async fn parallel_model(Json(body): Json<Value>) -> Response {
+    if body["messages"].as_array().unwrap().iter().any(|message| message["role"] == "tool") {
+        return model_reply(json!({"content":"finished"}), "stop");
+    }
+    let calls: Vec<_> = ["first", "second"].into_iter().enumerate().map(|(index, label)| json!({
+        "index": index, "id": label, "type": "function",
+        "function": {"name":"mcp__echo","arguments":json!({"label":label}).to_string()}
+    })).collect();
+    model_reply(json!({"tool_calls":calls}), "tool_calls")
+}
+
+async fn run_mcp_pair(
+    version: &'static str, has_session: bool, options: Option<Value>, deny_first: bool, peak: usize,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fixture = ParallelMcpFixture {
+        version, session: has_session, calls: Requests::default(), active: Arc::default(),
+        peak: Arc::default(), discoveries: Arc::default(),
+        overlap: (peak == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
+    };
+    let router = Router::new()
+        .route("/mcp", post(parallel_mcp).delete(|| async { StatusCode::NO_CONTENT }))
+        .route("/v1/chat/completions", post(parallel_model))
+        .with_state(fixture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    let url = format!("{origin}/mcp");
+    hermes_engine::connector::save(profile.path(), &url, "", false).unwrap();
+    let mut changes = json!({"approval_mode": if deny_first { "smart" } else { "off" }});
+    if let Some(options) = options {
+        changes["mcp_server_settings"] = json!({(url):options});
+    }
+    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    let mut session = Session::open(profile.path()).unwrap();
+    let (events, messages) = async_channel::unbounded();
+    let config = Config {
+        base_url: format!("{origin}/v1"), model: "mcp-pair-fixture".into(), api_key: String::new(),
+        kind: Default::default(), cliproxyapi: None,
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(session.turn(config, "Run two utilities".into(), events, CancellationToken::new()), async {
+            let mut approvals = Vec::new();
+            let mut discoveries_at_approval = None;
+            while let Ok(event) = messages.recv().await {
+                if let Event::Approval { call, answer } = event {
+                    assert!(fixture.calls.lock().unwrap().is_empty(), "tool dispatched before approval");
+                    discoveries_at_approval = Some(fixture.discoveries.load(SeqCst));
+                    answer.send(call.id != "first").await.unwrap();
+                    approvals.push(call.id);
+                }
+            }
+            (approvals, discoveries_at_approval)
+        })
+    }).await.unwrap();
+    outcome.0.unwrap();
+    let (approvals, discoveries_at_approval) = outcome.1;
+    assert_eq!(approvals, if deny_first { vec!["first", "second"] } else { Vec::new() });
+    if let Some(previous) = discoveries_at_approval {
+        assert!(fixture.discoveries.load(SeqCst) > previous, "the server should refresh its tools after approval");
+    }
+    assert_eq!(fixture.peak.load(SeqCst), peak);
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), if deny_first { 1 } else { 2 });
+    if !deny_first {
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+    }
+    let results: Vec<_> = session.history().turns[0].entries.iter().filter_map(|entry| {
+        let Entry::Tool { id, approved, result, .. } = entry else { return None };
+        Some((id.as_str(), *approved, serde_json::from_str::<Value>(result).unwrap()))
+    }).collect();
+    assert_eq!(results[0].0, "first");
+    assert_eq!(results[0].1, !deny_first);
+    if !deny_first { assert_eq!(results[0].2["content"][0]["text"], "first"); }
+    assert_eq!((results[1].0, results[1].1), ("second", true));
+    assert_eq!(results[1].2, "second");
+    server.abort();
+}
+
+fn parallel_mcp_options() -> Value {
+    json!({"supports_parallel_tool_calls":true,"sampling":{"enabled":false},"elicitation":{"enabled":false}})
+}
+
+#[tokio::test]
+async fn streamable_mcp_tools_overlap_on_one_opted_in_session() {
+    run_mcp_pair("2025-06-18", true, Some(parallel_mcp_options()), false, 2).await;
+}
+
+#[tokio::test]
+async fn parallel_mcp_requires_opt_in_a_streamable_session_and_disabled_callbacks() {
+    run_mcp_pair("2025-06-18", true, None, false, 1).await;
+    run_mcp_pair("2024-11-05", true, Some(parallel_mcp_options()), false, 1).await;
+    run_mcp_pair("2025-06-18", false, Some(parallel_mcp_options()), false, 1).await;
+    let mut callbacks = parallel_mcp_options();
+    callbacks["elicitation"]["enabled"] = json!(true);
+    run_mcp_pair("2025-06-18", true, Some(callbacks), false, 1).await;
+}
+
+#[tokio::test]
+async fn parallel_mcp_only_dispatches_the_tool_that_was_approved() {
+    run_mcp_pair("2025-06-18", true, Some(parallel_mcp_options()), true, 1).await;
 }
 
 #[tokio::test]
@@ -622,6 +944,146 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
 
+#[tokio::test]
+async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_only_one_child() {
+    #[derive(Clone, Default)]
+    struct Fixture {
+        first_started: Arc<Notify>,
+        child_requests: Requests,
+    }
+
+    async fn model(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Response {
+        let messages = body["messages"].as_array().unwrap();
+        if body["model"] == "parent-model" {
+            if messages.iter().any(|message| message["role"] == "tool") {
+                return model_reply(json!({"content":"The parent can keep going."}), "stop");
+            }
+            let arguments = json!({"background":true,"tasks":[
+                {"goal":"Wait for an operator","role":"research","route":"notes"},
+                {"goal":"Return the second answer","role":"research","route":"notes"}
+            ]});
+            return model_reply(json!({"tool_calls":[{
+                "index":0,"id":"background-pair","type":"function",
+                "function":{"name":"delegate_task","arguments":arguments.to_string()}
+            }]}), "tool_calls");
+        }
+        assert_eq!(body["model"], "child-model");
+        assert_eq!(body["max_tokens"], 128);
+        let offered = body["tools"].as_array().into_iter().flatten()
+            .any(|tool| tool["function"]["name"] == "terminal");
+        assert!(!offered, "the role withdrew terminal tools");
+        let holds = messages.iter().any(|message| message["role"] == "user"
+            && message["content"].as_str().is_some_and(|text| text.contains("Wait for an operator")));
+        fixture.child_requests.lock().unwrap().push(body);
+        if holds {
+            fixture.first_started.notify_one();
+            return std::future::pending::<Response>().await;
+        }
+        model_reply(json!({"content":"The second answer."}), "stop")
+    }
+
+    let fixture = Fixture::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(model)).with_state(fixture.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    let changes = json!({"delegation":{
+        "routes":{"notes":{"provider":"chat","model":"child-model"}},
+        "roles":{"research":{"routes":["notes"],"allow_background":true,
+            "max_concurrent":1,"max_turns":2,"timeout_seconds":10,"max_output_tokens":128,
+            "terminal_tools":false}}
+    }});
+    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    let directory = profile.path().join("parent");
+    let mut session = Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap();
+    let controls = session.delegation_controls();
+    let (events, _receiver) = async_channel::unbounded();
+    let config = Config { base_url, model:"parent-model".into(), api_key:String::new(),
+        kind:Default::default(), cliproxyapi:None };
+    tokio::time::timeout(Duration::from_secs(5),
+        session.turn(config.clone(), "Start two background children.".into(), events, CancellationToken::new()))
+        .await.expect("the parent must not wait for background work").unwrap();
+    let queued = session.history().turns[0].entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("the parent received its queued delegation");
+    let queued: Value = serde_json::from_str(queued).unwrap();
+    let delegation = queued["delegation_id"].as_str().unwrap();
+    assert!(!delegation.is_empty());
+    let children = queued["results"].as_array().unwrap();
+    assert_eq!(children.len(), 2);
+    for (index, (child, goal)) in children.iter().zip(["Wait for an operator", "Return the second answer"]).enumerate() {
+        assert_eq!(child["delegation_id"], delegation);
+        assert_eq!(child["task_index"], index);
+        assert_eq!(child["task_count"], 2);
+        assert_eq!(child["goal"], goal);
+        assert_eq!(child["status"], "queued");
+        assert_eq!(child["model"], "child-model");
+        assert_eq!(child["role"], "research");
+        assert_eq!(child["route"], "notes");
+        assert_eq!(child["background"], true);
+        assert!(child["started_at"].as_i64().unwrap() > 0);
+        assert!(child["updated_at"].as_i64().unwrap() > 0);
+    }
+    tokio::time::timeout(Duration::from_secs(5), fixture.first_started.notified()).await.unwrap();
+    // Check task identity separately from the ledger's timestamp order.
+    let mut progress = controls.list(None);
+    progress.sort_by_key(|child| child.task_index);
+    assert_eq!((progress[0].status.as_str(), progress[1].status.as_str()), ("running", "queued"));
+    assert_eq!(fixture.child_requests.lock().unwrap().len(), 1);
+    assert_eq!(controls.cancel(Some(&progress[0].id)).unwrap(), 1);
+    tokio::time::timeout(Duration::from_secs(5), controls.wait_idle()).await.unwrap();
+    let listed = controls.list(Some(&progress[0].delegation_id));
+    let mut result = listed.clone();
+    result.sort_by_key(|child| child.task_index);
+    assert_eq!((result[0].status.as_str(), result[1].status.as_str()), ("interrupted", "completed"));
+    for (settled, admitted) in result.iter().zip(children) {
+        assert_eq!(admitted["id"], settled.id);
+        assert_eq!(settled.session_dir, profile.path().join("subagents").join(&settled.id));
+    }
+    assert_eq!(result[1].summary.as_deref(), Some("The second answer."));
+    assert_eq!(fixture.child_requests.lock().unwrap().len(), 2);
+
+    drop(session);
+    let reopened = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(session) = Session::open_for_profile(&directory, Some(profile.path()), profile.path()) {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(reopened.delegation_controls().list(None), listed);
+    let other = Session::open_for_profile(&profile.path().join("other"), Some(profile.path()), profile.path()).unwrap();
+    assert!(other.delegation_controls().list(Some(&result[1].id)).is_empty());
+    assert_eq!(other.delegation_controls().cancel(Some(&result[1].id)).unwrap(), 0);
+
+    for (scheduled, unattended) in [(true, false), (false, true)] {
+        let directory = profile.path().join(if scheduled { "scheduled" } else { "unattended" });
+        let mut rejected = if scheduled {
+            Session::open_scheduled(&directory, profile.path(), profile.path()).unwrap()
+        } else {
+            Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap()
+        };
+        let (events, _receiver) = async_channel::unbounded();
+        let policy = hermes_engine::TurnControls { unattended, ..Default::default() };
+        tokio::time::timeout(Duration::from_secs(5), rejected.run_controlled_turn(
+            config.clone(), Default::default(), "Start background work.".into(), vec![],
+            events, CancellationToken::new(), policy,
+        )).await.unwrap().unwrap();
+        let refusal = rejected.history().turns[0].entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+            _ => None,
+        }).expect("the delegate tool returned an explanation");
+        let refusal: Value = serde_json::from_str(refusal).unwrap();
+        assert_eq!(refusal["error"], "Background delegation requires an attended native conversation");
+        assert!(rejected.delegation_controls().list(None).is_empty());
+        assert_eq!(fixture.child_requests.lock().unwrap().len(), 2);
+    }
+    server.abort();
+}
+
 /// The endpoint reports no window and refuses long requests, as local model servers do.
 #[tokio::test]
 async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
@@ -831,7 +1293,9 @@ async fn a_delegated_child_can_run_commands_when_its_parent_can() {
     let (config, seen) = delegating_server().await;
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
+    assert!(session.process_controls().is_none());
     session.enable_local_processes("conversation").unwrap();
+    assert!(session.process_controls().is_some());
     let (tx, rx) = async_channel::unbounded();
     let run = tokio::spawn(async move { session.turn(config, "Build and test".into(), tx, CancellationToken::new()).await.unwrap() });
     while rx.recv().await.is_ok() {}
